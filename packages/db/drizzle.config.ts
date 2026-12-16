@@ -1,7 +1,7 @@
 import { defineConfig } from 'drizzle-kit';
 
-const devUrl = process.env.DATABASE_URL || 'postgresql://hearth@localhost:5432/hearth_dev';
-const testUrl = process.env.DATABASE_TEST_URL || 'postgresql://hearth@localhost:5433/hearth_test';
+const devUrl = process.env.DATABASE_URL || 'postgresql://hearth@127.0.0.1:5432/hearth_dev';
+const testUrl = process.env.DATABASE_TEST_URL || 'postgresql://hearth@127.0.0.1:5433/hearth_test';
 
 export default defineConfig({
   schema: './src/schema.ts',

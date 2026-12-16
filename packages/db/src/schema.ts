@@ -7,23 +7,28 @@ export const households = pgTable('households', {
   createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
 }, (t) => [index('households_name_idx').on(t.name)]);
 
+// Self-referencing FK: TypeScript cannot infer type of a const referenced in its own initializer.
+// This is a known limitation — no workaround without restructuring the schema.
 // @ts-ignore — self-referencing FK requires circular table reference
-export const locations = pgTable('locations', {
-  id: uuid('id').primaryKey().defaultRandom(),
-  householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
-  name: varchar('name', { length: 100 }).notNull(),
-  parentId: uuid('parent_id'),
-  createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
-},
-// @ts-ignore — self-referencing FK requires circular table reference
-(t) => [
-  index('locations_household_idx').on(t.householdId),
-  foreignKey({
-    columns: [t.parentId],
-    foreignColumns: [locations.id],
-    name: 'locations_parent_id_fk',
-  }),
-]);
+export const locations = pgTable(
+  'locations',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
+    name: varchar('name', { length: 100 }).notNull(),
+    parentId: uuid('parent_id'),
+    createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
+  },
+  // @ts-ignore — self-referencing FK callback references the table being defined
+  (t) => [
+    index('locations_household_idx').on(t.householdId),
+    foreignKey({
+      columns: [t.parentId],
+      foreignColumns: [locations.id],
+      name: 'locations_parent_id_fk',
+    }),
+  ],
+);
 
 export const products = pgTable('products', {
   id: uuid('id').primaryKey().defaultRandom(),

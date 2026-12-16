@@ -1,8 +1,8 @@
 import Fastify from 'fastify';
-import { registerRoutes } from './routes.js';
+import { registerRoutes, appPool } from './routes.js';
 
 const PORT = parseInt(process.env.API_PORT || '3000', 10);
-const HOST = process.env.API_HOST || '0.0.0.0';
+const HOST = process.env.API_HOST || '127.0.0.1';
 
 const app = Fastify({
   logger: {
@@ -17,6 +17,7 @@ await registerRoutes(app);
 const shutdown = async () => {
   app.log.info('Shutting down...');
   await app.close();
+  await appPool.end();
   process.exit(0);
 };
 

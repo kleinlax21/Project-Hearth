@@ -4,19 +4,11 @@ import { drizzle } from 'drizzle-orm/node-postgres';
 import { sql } from 'drizzle-orm';
 import * as schema from '@hearth/db/schema';
 
-const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://hearth@127.0.0.1:5432/hearth_dev';
+const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://hearth@127.0.0.1:5433/hearth_test';
 
 // Shared application-level connection pool
 const pool = new Pool({ connectionString: DATABASE_URL });
 const db = drizzle(pool, { schema });
-
-// Graceful shutdown
-const shutdown = async (app: FastifyInstance) => {
-  app.log.info('Shutting down...');
-  await pool.end();
-  await app.close();
-  process.exit(0);
-};
 
 async function health(_req: FastifyRequest, reply: FastifyReply) {
   try {
@@ -69,13 +61,10 @@ async function stockBalances(_req: FastifyRequest, reply: FastifyReply) {
   }
 }
 
+export { pool as appPool };
+
 export async function registerRoutes(app: FastifyInstance) {
   app.get('/health', health);
   app.get('/api/products', products);
   app.get('/api/stock', stockBalances);
-
-  // Register graceful shutdown lifecycle hooks
-  app.addHook('onClose', async () => {
-    await shutdown(app);
-  });
 }

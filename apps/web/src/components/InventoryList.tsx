@@ -23,16 +23,24 @@ function InventoryList() {
   const fetchInventory = useCallback(async () => {
     try {
       setLoading(true);
-      const [stockRes, productsRes] = await Promise.all([
-        fetch('/api/stock').then((r) => r.json()),
-        fetch('/api/products').then((r) => r.json()),
-      ]);
+      const stockRes = await fetch('/api/stock');
+      const productsRes = await fetch('/api/products');
 
-      const stockItems: StockItem[] = stockRes.stockBalances || [];
-      const products: ProductInfo[] = productsRes.products || [];
+      if (!stockRes.ok) {
+        throw new Error(`Stock API returned ${stockRes.status}`);
+      }
+      if (!productsRes.ok) {
+        throw new Error(`Products API returned ${productsRes.status}`);
+      }
 
-      const mapped = stockItems.map((s) => {
-        const product = products.find((p) => p.id === s.productId);
+      const stockBody = await stockRes.json() as { stockBalances?: StockItem[] };
+      const productsBody = await productsRes.json() as { products?: ProductInfo[] };
+
+      const stockData: StockItem[] = stockBody.stockBalances || [];
+      const productData: ProductInfo[] = productsBody.products || [];
+
+      const mapped = stockData.map((s: StockItem) => {
+        const product = productData.find((p: ProductInfo) => p.id === s.productId);
         return { stock: s, product: product || { id: s.productId, name: 'Unknown', category: null } };
       });
 
