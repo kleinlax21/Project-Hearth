@@ -3,10 +3,10 @@ import { Pool } from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { sql, eq, and, gte, lte, isNull } from 'drizzle-orm';
 import * as schema from '@hearth/db/schema';
+import { getDatabaseUrl } from '@hearth/db/dbConfig';
 
-const DATABASE_URL = process.env.DATABASE_URL || 'postgresql://hearth@127.0.0.1:5432/hearth_dev';
-
-// Shared application-level connection pool
+// Shared application-level connection pool — uses centralized config
+const DATABASE_URL = getDatabaseUrl();
 const pool = new Pool({ connectionString: DATABASE_URL });
 const db = drizzle(pool, { schema });
 

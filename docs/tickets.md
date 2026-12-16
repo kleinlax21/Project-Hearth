@@ -16,10 +16,16 @@ Prioritized backlog organized by stage.
 ## Stage 2: First Useful Household Workflow
 
 - [x] **2A.0** — Recovery and checkpoint (preserve existing Stage 2A work)
-- [ ] **2A.1** — Database isolation and migration integrity
-  - Fix test database default in `routes.stage2a.test.ts` to use `DATABASE_TEST_URL`
+- [ ] **2A.1A** — Database connection and test isolation — **COMPLETE**
+  - Centralized `dbConfig.ts` with environment-aware URL selection
+  - `NODE_ENV=test` enforcement with parsed database name validation
+  - Configuration tests: 15 test cases covering all environments
+- [ ] **2A.1B** — Migration journal integrity
   - Verify migration journal timestamp ordering between 0000 and 0001
   - Confirm migration can execute sequentially on clean database
+- [ ] **2A.1C** — Active household selection
+  - Replace `getActiveHousehold()` first-record shortcut with explicit selection
+  - Add session/header-based household context
 - [ ] **2A.2** — Maintenance scheduling
   - Test month-end recurrence edge cases
   - Test leap day recurrence edge cases

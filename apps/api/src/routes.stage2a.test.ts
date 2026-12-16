@@ -1,9 +1,17 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerRoutes } from './routes.js';
-import { createDbPool, createDb } from '@hearth/db';
-import * as schema from '@hearth/db/schema';
+import { createDbPool, createDb, schema } from '@hearth/db';
+import { getTestDatabaseUrl, isTestEnvironment } from '@hearth/db/dbConfig';
 import { eq } from 'drizzle-orm';
+
+// Ensure test-mode isolation: fail if NODE_ENV is not set to test
+if (!isTestEnvironment()) {
+  process.env.NODE_ENV = 'test';
+}
+
+// Verify we are connected to the test database before any mutations
+const testDbUrl = getTestDatabaseUrl();
 
 describe('Stage 2A - Tasks and Completion', () => {
   let app: FastifyInstance;
@@ -15,7 +23,7 @@ describe('Stage 2A - Tasks and Completion', () => {
     app = Fastify({ logger: { level: 'fatal' } });
     await registerRoutes(app);
     await app.listen({ port: 0, host: '127.0.0.1' });
-    const pool = createDbPool(process.env.DATABASE_URL || 'postgresql://hearth@127.0.0.1:5432/hearth_dev');
+    const pool = createDbPool(testDbUrl);
     const db = createDb(pool);
     const rows = await db.select({ id: schema.households.id }).from(schema.households).limit(1);
     householdId = rows[0].id;

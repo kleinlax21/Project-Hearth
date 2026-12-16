@@ -11,3 +11,13 @@ export function createDb(pool: ReturnType<typeof createDbPool>) {
 }
 
 export { schema };
+
+// Database configuration — centralized, validated URL selection
+export {
+  getDatabaseUrl,
+  getDatabaseEnvironment,
+  isTestEnvironment,
+  getTestDatabaseUrl,
+  validateDatabaseTarget,
+  resetConfigForTesting,
+} from './dbConfig.js';

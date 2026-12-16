@@ -53,3 +53,37 @@ Use these roles sequentially within a single task. Label your work with the acti
 - Update `PROJECT_STATE.md` before ending each assignment.
 - Preserve the existing two-attempt debugging escalation rule.
 - Do not automatically begin the next work package.
+
+## Session Health Reporting
+
+At the conclusion of EVERY future development assignment, recovery session, escalation, or checkpoint report, include a SESSION HEALTH section.
+
+Report the following:
+
+- Current context window tokens used
+- Maximum context window capacity
+- Percentage of context utilized
+- Estimated remaining context capacity
+- Source of the reported measurements
+- Recommended continuation strategy
+
+Use this format:
+
+SESSION HEALTH
+
+Context used:
+Context capacity:
+Context utilization:
+Context remaining:
+Measurement source:
+Recommendation:
+
+IMPORTANT:
+
+- Only report actual context usage if it is available through native tools, system-provided environment details, or reliable runtime metadata.
+- Do not fabricate measurements.
+- Do not confuse cumulative API token usage with current context window occupancy.
+- Do not calculate current usage from conversation message counts or character counts.
+- Do not inspect private extension storage, authentication data, or unrelated application files to obtain these metrics.
+- If current context usage is unavailable, report: "Current context usage unavailable to the model. Please reference the Cline context window indicator."
+- If measurements are available, distinguish the latest observable measurement from the final token count after generating your response.

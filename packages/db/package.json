@@ -8,6 +8,7 @@
   "exports": {
     ".": "./src/index.ts",
     "./schema": "./src/schema.ts",
+    "./dbConfig": "./src/dbConfig.ts",
     "./migrations": "./src/migrations/index.ts"
   },
   "scripts": {

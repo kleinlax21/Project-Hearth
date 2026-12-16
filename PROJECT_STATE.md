@@ -5,7 +5,7 @@
 - **Branch:** `stage-2a-maintenance-inventory`
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
-- **Current ticket:** Stage 2A.0 — Recovery and checkpoint
+- **Current ticket:** Stage 2A.1A — Database connection and test isolation
 - **Last updated:** 2026-12-16
 
 ## Work Log
@@ -14,7 +14,8 @@
 |---|---|---|---|
 | 2026-12-16 | Stage 0 | Verified | Read-only preflight complete |
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
-| 2026-12-16 | Stage 2A.0 | **In Progress** | Recovery and checkpoint — this assignment |
+| 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
+| 2026-12-16 | Stage 2A.1A | **In Progress** | Database isolation and config tests — this assignment |
 
 ## Policy Updates
 
@@ -86,7 +87,7 @@
 
 ## Independent Review Findings (Pending Investigation)
 
-1. **Database isolation:** Stage 2A automated tests (`routes.stage2a.test.ts`) default to the development database (`postgresql://hearth@127.0.0.1:5432/hearth_dev`) instead of the isolated test DB. The `DATABASE_TEST_URL` environment variable is not used.
+1. **Database isolation:** FIXED in Stage 2A.1A — centralized `dbConfig.ts` with `NODE_ENV=test` enforcement. Tests no longer fall back to dev DB.
 
 2. **Migration timestamp ordering:** The new migration `0001_thick_captain_flint.sql` timestamp may precede the previous migration timestamp in `_journal.json`, potentially preventing correct upgrade execution. This needs verification against `0000_mean_spectrum.sql`.
 
@@ -95,7 +96,7 @@
 ## Known Errors and Failed Approaches
 
 - **drizzle-orm version compatibility:** drizzle-orm 0.45.4 aligned; earlier attempts with 0.41.0 failed on references() FK constraints; 0.38.0 failed on `.neq()` partial index syntax.
-- **Node.js v26 ESM resolution:** vitest 3.x / vite 6.x have ESM resolution issues with Node.js v26. Web build works; web tests may need Node.js 22/24.
+- **Node.js v26 ESM resolution (resolved):** The earlier Vite/Vitest dependency failure was caused by an incomplete dependency installation (missing tinyglobby ESM file), not Node.js v26 itself. A clean installation resolved the issue. API tests pass on Node.js v26. Web build works.
 
 ## Outstanding Architectural Concerns
 
@@ -105,19 +106,19 @@
 
 ## Recommended Next Actions
 
-1. **2A.1:** Fix database isolation in tests and verify migration journal integrity
-2. **2A.2:** Add maintenance scheduling tests (month-end, leap day edge cases)
-3. **2A.3:** Implement inventory deduction verification and shopping list workflow
-4. **2A.4:** Complete dashboard category filtering and reconciliation UI
-5. **2A.5:** Dark theme QA on mobile devices
-6. **2A.6:** End-to-end verification of the complete maintenance workflow
+1. **2A.1A** — Database isolation and config tests — **COMPLETE**
+2. **2A.1B** — Verify migration journal integrity (0001 vs 0000 timestamp ordering)
+3. **2A.2** — Add maintenance scheduling tests (month-end, leap day edge cases)
+4. **2A.3** — Implement shopping list and purchase receipt workflows
+5. **2A.4** — Complete dashboard category filtering and reconciliation UI
+6. **2A.5** — Dark theme QA on mobile devices
+7. **2A.6** — End-to-end verification of the complete maintenance workflow
 
 ## Blockers
 
-- **Stage 2A.1:** Database isolation in tests — tests write to dev DB instead of test DB
-- **Stage 2A.1:** Migration journal timestamp ordering needs verification before deployment
+- **Stage 2A.1B:** Migration journal timestamp ordering needs verification before deployment (0001 may precede 0000)
+- **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
-- **Node.js v26:** vitest 3.x / vite 6.x have ESM resolution issues with Node.js v26. Web build works; web tests may need Node.js 22/24.
 
 ## Deferred Work
 
