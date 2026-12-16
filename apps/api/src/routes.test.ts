@@ -33,7 +33,7 @@ describe('API Round-Trip', () => {
     // Verify seeded product
     const filter = json.products.find((p: { name: string }) => p.name === 'HVAC Air Filter 20x20x1');
     expect(filter).toBeDefined();
-    expect(filter.category).toBe('HVAC');
+    expect(filter.category).toBe('Home Maintenance');
   });
 
   it('returns 200 /api/stock with stock balances', async () => {

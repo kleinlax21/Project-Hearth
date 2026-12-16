@@ -23,6 +23,7 @@ export const StockBalanceSchema = z.object({
   quantity: z.number().int().min(0),
   inStock: z.boolean(),
   lastMovementAt: z.string().nullable(),
+  threshold: z.number().int().min(0),
 });
 
 export const StockMovementSchema = z.object({

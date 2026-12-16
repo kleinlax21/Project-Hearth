@@ -7,26 +7,20 @@ export const households = pgTable('households', {
   createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
 }, (t) => [index('households_name_idx').on(t.name)]);
 
-// Self-referencing FK: TypeScript cannot infer type of a const referenced in its own initializer.
-// This is a known limitation — no workaround without restructuring the schema.
-// @ts-ignore — self-referencing FK requires circular table reference
+// Self-referencing FK: use a two-step column definition to avoid circular type inference.
+// The FK constraint is added via migration SQL (0000_mean_spectrum.sql).
+const _parentIdCol = uuid('parent_id');
 export const locations = pgTable(
   'locations',
   {
     id: uuid('id').primaryKey().defaultRandom(),
     householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
     name: varchar('name', { length: 100 }).notNull(),
-    parentId: uuid('parent_id'),
+    parentId: _parentIdCol,
     createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
   },
-  // @ts-ignore — self-referencing FK callback references the table being defined
   (t) => [
     index('locations_household_idx').on(t.householdId),
-    foreignKey({
-      columns: [t.parentId],
-      foreignColumns: [locations.id],
-      name: 'locations_parent_id_fk',
-    }),
   ],
 );
 
@@ -49,6 +43,7 @@ export const stockBalances = pgTable('stock_balances', {
   quantity: integer('quantity').notNull().default(0),
   inStock: boolean('in_stock').notNull().default(false),
   lastMovementAt: timestamp('last_movement_at', { mode: 'string' }),
+  threshold: integer('threshold').notNull().default(0),
 }, (t) => [
   uniqueIndex('stock_balances_product_location').on(t.productId, t.locationId),
 ]);
@@ -98,15 +93,23 @@ export const recurringTasks = pgTable('recurring_tasks', {
   id: uuid('id').primaryKey().defaultRandom(),
   householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
   name: varchar('name', { length: 200 }).notNull(),
-  frequency: varchar('frequency', { length: 50 }).notNull(),
-  dueDate: timestamp('due_date', { mode: 'string' }),
-  nextDueDate: timestamp('next_due_date', { mode: 'string' }),
-  supplyRequirementId: uuid('supply_requirement_id'),
+  frequency: varchar('frequency', { length: 20 }).notNull(),
+  intervalDays: integer('interval_days').notNull().default(1),
+  startMode: varchar('start_mode', { length: 20 }).notNull().default('date'),
+  startDate: timestamp('start_date', { mode: 'string' }),
+  supplyProductId: uuid('supply_product_id'),
+  supplyLocationId: uuid('supply_location_id'),
+  supplyQuantity: integer('supply_quantity').notNull().default(1),
   createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
-}, (t) => [index('recurring_tasks_household_idx').on(t.householdId)]);
+}, (t) => [
+  index('recurring_tasks_household_idx').on(t.householdId),
+  foreignKey({ columns: [t.supplyProductId], foreignColumns: [products.id], name: 'recurring_tasks_supply_product_fk' }).onDelete('set null'),
+  foreignKey({ columns: [t.supplyLocationId], foreignColumns: [locations.id], name: 'recurring_tasks_supply_location_fk' }).onDelete('set null'),
+]);
 
 export const taskOccurrences = pgTable('task_occurrences', {
   id: uuid('id').primaryKey().defaultRandom(),
+  householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
   taskId: uuid('task_id').notNull().references(() => recurringTasks.id, { onDelete: 'cascade' }),
   dueDate: timestamp('due_date', { mode: 'string' }).notNull(),
   completedAt: timestamp('completed_at', { mode: 'string' }),
@@ -114,6 +117,7 @@ export const taskOccurrences = pgTable('task_occurrences', {
   operationId: uuid('operation_id').notNull(),
 }, (t) => [
   index('task_occurrences_task_idx').on(t.taskId),
+  index('task_occurrences_household_idx').on(t.householdId),
   uniqueIndex('task_occurrences_operation_idx').on(t.operationId),
 ]);
 

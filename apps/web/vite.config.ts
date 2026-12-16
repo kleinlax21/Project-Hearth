@@ -12,8 +12,8 @@ export default defineConfig({
         name: 'Hearth',
         short_name: 'Hearth',
         description: 'Household manager',
-        theme_color: '#4a6741',
-        background_color: '#faf9f6',
+        background_color: '#101311',
+        theme_color: '#8DB596',
         display: 'standalone',
         orientation: 'portrait',
         icons: [

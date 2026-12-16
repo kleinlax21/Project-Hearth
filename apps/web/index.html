@@ -1,16 +1,17 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" style="color-scheme:dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#4a6741" />
+    <meta name="theme-color" content="#101311" />
+    <meta name="color-scheme" content="dark" />
     <meta name="description" content="Hearth — Household manager" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>Hearth</title>
     <style>
-      /* Reset and base */
+      /* Reset and base — dark first paint */
       *, *::before, *::after {
         box-sizing: border-box;
         margin: 0;
@@ -18,26 +19,26 @@
       }
 
       :root {
-        /* Warm neutral palette */
-        --color-bg: #faf9f6;
-        --color-surface: #ffffff;
-        --color-surface-elevated: #ffffff;
-        --color-text-primary: #2c2c2c;
-        --color-text-secondary: #6b6b6b;
-        --color-text-tertiary: #9a9a9a;
-        --color-border: #e8e6e1;
-        --color-border-light: #f0efe9;
+        /* Warm neutral dark palette — shared CSS variables */
+        --color-bg: #101311;
+        --color-surface: #1A1F1C;
+        --color-surface-elevated: #242B26;
+        --color-text-primary: #F2F4F2;
+        --color-text-secondary: #A6B0A8;
+        --color-text-tertiary: #7A8678;
+        --color-border: #2A322C;
+        --color-border-light: #232B24;
 
         /* Sage / green accent */
-        --color-accent: #4a6741;
-        --color-accent-light: #6b8f60;
-        --color-accent-subtle: #e8f0e6;
-        --color-accent-pressed: #3d5836;
+        --color-accent: #8DB596;
+        --color-accent-light: #A7CBB0;
+        --color-accent-subtle: #1E2A20;
+        --color-accent-pressed: #7BA384;
 
         /* Status colors */
-        --color-success: #4a6741;
-        --color-warning: #c49a3c;
-        --color-error: #b84a4a;
+        --color-success: #8DB596;
+        --color-warning: #E4B363;
+        --color-error: #E57373;
 
         /* Spacing */
         --space-xs: 4px;
@@ -59,9 +60,9 @@
         --radius-full: 9999px;
 
         /* Shadows */
-        --shadow-sm: 0 1px 2px rgba(0,0,0,0.04);
-        --shadow-md: 0 2px 8px rgba(0,0,0,0.06);
-        --shadow-lg: 0 4px 16px rgba(0,0,0,0.08);
+        --shadow-sm: 0 1px 2px rgba(0,0,0,0.3);
+        --shadow-md: 0 2px 8px rgba(0,0,0,0.4);
+        --shadow-lg: 0 4px 16px rgba(0,0,0,0.5);
 
         /* Safe areas */
         --safe-top: env(safe-area-inset-top, 0px);
@@ -73,6 +74,7 @@
       html {
         font-size: 16px;
         -webkit-text-size-adjust: 100%;
+        background-color: #101311;
       }
 
       body {
@@ -100,7 +102,29 @@
       }
 
       input, select, textarea {
-        font-size: 16px; /* Prevents iOS zoom */
+        font-size: 16px;
+        background: var(--color-surface);
+        color: var(--color-text-primary);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-sm);
+        padding: var(--space-sm) var(--space-md);
+      }
+
+      input:focus, select:focus, textarea:focus {
+        outline: 2px solid var(--color-accent);
+        outline-offset: 1px;
+      }
+
+      dialog {
+        background: var(--color-surface-elevated);
+        color: var(--color-text-primary);
+        border: 1px solid var(--color-border);
+        border-radius: var(--radius-lg);
+        padding: var(--space-xl);
+      }
+
+      dialog::backdrop {
+        background: rgba(0, 0, 0, 0.6);
       }
     </style>
   </head>

@@ -29,6 +29,7 @@ export type StockBalance = {
   quantity: number;
   inStock: boolean;
   lastMovementAt: string | null;
+  threshold: number;
 };
 
 export type StockMovementType =
@@ -58,14 +59,18 @@ export type RecurringTask = {
   householdId: string;
   name: string;
   frequency: string;
-  dueDate: string | null;
-  nextDueDate: string | null;
-  supplyRequirementId: string | null;
+  intervalDays: number;
+  startMode: string;
+  startDate: string | null;
+  supplyProductId: string | null;
+  supplyLocationId: string | null;
+  supplyQuantity: number;
   createdAt: string;
 };
 
 export type TaskOccurrence = {
   id: string;
+  householdId: string;
   taskId: string;
   dueDate: string;
   completedAt: string | null;

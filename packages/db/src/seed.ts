@@ -58,7 +58,7 @@ async function seed() {
         .values({
           householdId: household.id,
           name: 'HVAC Air Filter 20x20x1',
-          category: 'HVAC',
+          category: 'Home Maintenance',
           barcode: '885998012345',
         })
         .returning()) as Array<{ id: string; householdId: string; name: string; category: string | null; barcode: string | null; createdAt: string }>;
@@ -69,7 +69,7 @@ async function seed() {
         .values({
           householdId: household.id,
           name: 'Bath Tissue 12-Pack',
-          category: 'Paper',
+          category: 'Paper Products',
           barcode: '012345678901',
         })
         .returning()) as Array<{ id: string; householdId: string; name: string; category: string | null; barcode: string | null; createdAt: string }>;
@@ -78,8 +78,8 @@ async function seed() {
       console.log(`Created products: Filter (${filterProduct.id}), Paper (${paperProduct.id})`);
 
       await tx.insert(schema.stockBalances).values([
-        { productId: filterProduct.id, locationId: garage.id, quantity: 3, inStock: true },
-        { productId: paperProduct.id, locationId: kitchen.id, quantity: 2, inStock: true },
+        { productId: filterProduct.id, locationId: garage.id, quantity: 3, inStock: true, threshold: 1 },
+        { productId: paperProduct.id, locationId: kitchen.id, quantity: 2, inStock: true, threshold: 0 },
       ]);
 
       console.log('Created initial stock balances');
@@ -114,6 +114,63 @@ async function seed() {
       ]);
 
       console.log('Created seed stock movements');
+
+      // Create HVAC filter replacement task: 90-day interval, completion-based start, 1 filter from garage
+      const filterTaskRows = (await tx
+        .insert(schema.recurringTasks)
+        .values({
+          householdId: household.id,
+          name: 'HVAC Filter Replacement',
+          frequency: 'days',
+          intervalDays: 90,
+          startMode: 'completion',
+          startDate: null,
+          supplyProductId: filterProduct.id,
+          supplyLocationId: garage.id,
+          supplyQuantity: 1,
+        })
+        .returning()) as Array<{ id: string; householdId: string; name: string; frequency: string; intervalDays: number; startMode: string; startDate: string | null; supplyProductId: string | null; supplyLocationId: string | null; supplyQuantity: number; createdAt: string }>;
+      const filterTask = filterTaskRows[0];
+
+      // Create monthly vacuuming task: no supply
+      const vacuumTaskRows = (await tx
+        .insert(schema.recurringTasks)
+        .values({
+          householdId: household.id,
+          name: 'Vacuum Living Room',
+          frequency: 'months',
+          intervalDays: 1,
+          startMode: 'date',
+          startDate: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+          supplyProductId: null,
+          supplyLocationId: null,
+          supplyQuantity: 1,
+        })
+        .returning()) as Array<{ id: string; householdId: string; name: string; frequency: string; intervalDays: number; startMode: string; startDate: string | null; supplyProductId: string | null; supplyLocationId: string | null; supplyQuantity: number; createdAt: string }>;
+      const vacuumTask = vacuumTaskRows[0];
+
+      // Create first occurrence for the filter task (due today)
+      const today = new Date().toISOString();
+      await tx.insert(schema.taskOccurrences).values({
+        householdId: household.id,
+        taskId: filterTask.id,
+        dueDate: today,
+        completedAt: null,
+        completedBy: null,
+        operationId: 'c0000000-0000-0000-0000-000000000001',
+      });
+
+      // Create first occurrence for the vacuum task (due today)
+      await tx.insert(schema.taskOccurrences).values({
+        householdId: household.id,
+        taskId: vacuumTask.id,
+        dueDate: today,
+        completedAt: null,
+        completedBy: null,
+        operationId: 'c0000000-0000-0000-0000-000000000002',
+      });
+
+      console.log(`Created tasks: Filter (${filterTask.id}), Vacuum (${vacuumTask.id})`);
       console.log('Seed data complete.');
     });
   } catch (err) {
