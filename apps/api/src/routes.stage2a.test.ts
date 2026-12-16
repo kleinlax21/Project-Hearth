@@ -1,14 +1,16 @@
+// Set NODE_ENV before any imports that may initialize database connections.
+// This prevents the cache isolation defect where a development connection
+// leaks into test mode.
+if (process.env.NODE_ENV !== 'test') {
+  process.env.NODE_ENV = 'test';
+}
+
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerRoutes } from './routes.js';
 import { createDbPool, createDb, schema } from '@hearth/db';
-import { getTestDatabaseUrl, isTestEnvironment } from '@hearth/db/dbConfig';
+import { getTestDatabaseUrl, isTestEnvironment, getDatabaseUrl, getDatabaseEnvironment, verifyDatabaseTarget } from '@hearth/db/dbConfig';
 import { eq } from 'drizzle-orm';
-
-// Ensure test-mode isolation: fail if NODE_ENV is not set to test
-if (!isTestEnvironment()) {
-  process.env.NODE_ENV = 'test';
-}
 
 // Verify we are connected to the test database before any mutations
 const testDbUrl = getTestDatabaseUrl();
@@ -96,5 +98,137 @@ describe('Stage 2A - Tasks and Completion', () => {
     expect(json.task.name).toBe('Test Task');
     expect(json.task.frequency).toBe('days');
     expect(json.task.intervalDays).toBe(7);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Configuration isolation and validation regression tests
+// ---------------------------------------------------------------------------
+
+describe('Configuration isolation and validation', () => {
+  it('getDatabaseEnvironment returns test when NODE_ENV=test', () => {
+    expect(getDatabaseEnvironment()).toBe('test');
+  });
+
+  it('isTestEnvironment returns true when NODE_ENV=test', () => {
+    expect(isTestEnvironment()).toBe(true);
+  });
+
+  it('verifyDatabaseTarget passes for test database', () => {
+    expect(() => verifyDatabaseTarget('hearth_test', 'regression')).not.toThrow();
+  });
+
+  it('verifyDatabaseTarget rejects development database', () => {
+    expect(() => verifyDatabaseTarget('hearth_dev', 'regression')).toThrow(
+      'regression: expected database "hearth_dev" but got "hearth_test".',
+    );
+  });
+
+  it('validateTestDatabase rejects dev port 5432', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5432/hearth_test';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL uses the development port (5432). Tests must use port 5433.',
+    );
+  });
+
+  it('validateTestDatabase rejects dev database hearth_dev', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5433/hearth_dev';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL points to the development database. Tests must target hearth_test to avoid corrupting development data.',
+    );
+  });
+
+  it('validateTestDatabase rejects default database "hearth"', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5433/hearth';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL points to the default database. Tests must target hearth_test to avoid corrupting development data.',
+    );
+  });
+
+  it('validateTestDatabase rejects unknown database', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5433/hearth_unknown';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL targets unknown database "hearth_unknown". Expected "hearth_test" to ensure test isolation.',
+    );
+  });
+
+  it('validateTestDatabase rejects remote host', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@10.0.0.5:5433/hearth_test';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL points to a remote host. Only local loopback connections are allowed.',
+    );
+  });
+
+  it('validateTestDatabase rejects unsupported protocol', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'mysql://user:pass@127.0.0.1:5433/hearth_test';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL uses unsupported protocol. Only PostgreSQL protocol is allowed.',
+    );
+  });
+
+  it('validateTestDatabase rejects connection parameters that override target', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5433/hearth_test?host=evil.com&port=9999';
+    expect(() => validateTestDatabase(url)).toThrow(
+      'DATABASE_TEST_URL contains connection parameters that could override the validated target.',
+    );
+  });
+
+  it('validateTestDatabase rejects malformed URL', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    expect(() => validateTestDatabase('not-a-url')).toThrow(
+      'DATABASE_TEST_URL is malformed. Expected a valid PostgreSQL connection string.',
+    );
+  });
+
+  it('validateTestDatabase rejects missing URL', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    expect(() => validateTestDatabase(undefined)).toThrow(
+      'DATABASE_TEST_URL is required when NODE_ENV=test but was not set.',
+    );
+  });
+
+  it('validateTestDatabase accepts valid test URL with postgres: protocol', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgres://user:pass@localhost:5433/hearth_test';
+    expect(() => validateTestDatabase(url)).not.toThrow();
+    expect(validateTestDatabase(url)).toBe(url);
+  });
+
+  it('validateTestDatabase accepts valid test URL with 127.0.0.1', async () => {
+    const { validateTestDatabase } = await import('@hearth/db/dbConfig');
+    const url = 'postgresql://user:pass@127.0.0.1:5433/hearth_test';
+    expect(() => validateTestDatabase(url)).not.toThrow();
+    expect(validateTestDatabase(url)).toBe(url);
+  });
+
+  it('getTestDatabaseUrl throws when NODE_ENV is not test', async () => {
+    const { getTestDatabaseUrl } = await import('@hearth/db/dbConfig');
+    const saved = process.env.NODE_ENV;
+    try {
+      process.env.NODE_ENV = 'development';
+      expect(() => getTestDatabaseUrl()).toThrow(
+        'getTestDatabaseUrl() may only be called when NODE_ENV=test. Current NODE_ENV=development',
+      );
+    } finally {
+      process.env.NODE_ENV = saved;
+    }
+  });
+
+  it('getDatabaseUrl returns test URL when NODE_ENV=test', () => {
+    const url = getDatabaseUrl();
+    expect(url).toContain('hearth_test');
+    expect(url).toContain('5433');
+  });
+
+  it('verifyDatabaseTarget rejects non-test database in test mode', async () => {
+    const { verifyDatabaseTarget } = await import('@hearth/db/dbConfig');
+    expect(() => verifyDatabaseTarget('hearth_dev', 'regression')).toThrow();
   });
 });

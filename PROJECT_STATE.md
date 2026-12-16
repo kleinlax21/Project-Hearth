@@ -15,7 +15,7 @@
 | 2026-12-16 | Stage 0 | Verified | Read-only preflight complete |
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
-| 2026-12-16 | Stage 2A.1A | **In Progress** | Database isolation and config tests — this assignment |
+| 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1A-R1 | **Complete** | Independent review corrections: eliminated config cache, added comprehensive URL validation, added 18 regression tests |
 
 ## Policy Updates
 
@@ -103,16 +103,18 @@
 1. **Balance derivation:** The `today` endpoint calculates inventoryHealthPct by comparing quantity > threshold, but the architecture directive requires deriving balances from signed movements, not cached columns. The current `stock_balances.quantity` is a cached column that gets updated on movements. This is a known shortcut that should be reconciled.
 2. **Household boundary enforcement:** The `getActiveHousehold()` shortcut bypasses proper household scoping. All queries should be explicitly household-filtered via session context.
 3. **Migration journal integrity:** The 0001 migration's position in the journal needs verification before deployment to ensure correct sequential execution.
+4. **TS18046 pre-existing error (Stage 2A.2):** `apps/api/src/routes.ts:233` — `'req.params' is of type 'unknown'`. This predates the current assignment and is recorded as a separate ticket. Do not expand Stage 2A.1A into maintenance route implementation.
 
 ## Recommended Next Actions
 
 1. **2A.1A** — Database isolation and config tests — **COMPLETE**
-2. **2A.1B** — Verify migration journal integrity (0001 vs 0000 timestamp ordering)
-3. **2A.2** — Add maintenance scheduling tests (month-end, leap day edge cases)
-4. **2A.3** — Implement shopping list and purchase receipt workflows
-5. **2A.4** — Complete dashboard category filtering and reconciliation UI
-6. **2A.5** — Dark theme QA on mobile devices
-7. **2A.6** — End-to-end verification of the complete maintenance workflow
+2. **2A.1A-R1** — Independent review corrections — **COMPLETE**
+3. **2A.1B** — Verify migration journal integrity (0001 vs 0000 timestamp ordering)
+4. **2A.2** — Add maintenance scheduling tests (month-end, leap day edge cases) + fix TS18046
+5. **2A.3** — Implement shopping list and purchase receipt workflows
+6. **2A.4** — Complete dashboard category filtering and reconciliation UI
+7. **2A.5** — Dark theme QA on mobile devices
+8. **2A.6** — End-to-end verification of the complete maintenance workflow
 
 ## Blockers
 

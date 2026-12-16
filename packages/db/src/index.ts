@@ -19,5 +19,6 @@ export {
   isTestEnvironment,
   getTestDatabaseUrl,
   validateDatabaseTarget,
+  verifyDatabaseTarget,
   resetConfigForTesting,
 } from './dbConfig.js';

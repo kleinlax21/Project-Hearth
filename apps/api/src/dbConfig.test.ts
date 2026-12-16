@@ -68,7 +68,7 @@ describe('Database Configuration', () => {
   describe('Test isolation validation', () => {
     it('rejects development database in test mode', () => {
       process.env.NODE_ENV = 'test';
-      process.env.DATABASE_TEST_URL = 'postgresql://hearth@127.0.0.1:5432/hearth_dev';
+      process.env.DATABASE_TEST_URL = 'postgresql://hearth@127.0.0.1:5433/hearth_dev';
       const { getTestDatabaseUrl, resetConfigForTesting } = require('@hearth/db/dbConfig');
       resetConfigForTesting();
       expect(() => getTestDatabaseUrl()).toThrow(/development database/);
@@ -95,7 +95,7 @@ describe('Database Configuration', () => {
       process.env.DATABASE_TEST_URL = 'not-a-valid-url';
       const { getTestDatabaseUrl, resetConfigForTesting } = require('@hearth/db/dbConfig');
       resetConfigForTesting();
-      expect(() => getTestDatabaseUrl()).toThrow(/unknown database|expected "hearth_test"/);
+      expect(() => getTestDatabaseUrl()).toThrow(/malformed/);
     });
   });
 

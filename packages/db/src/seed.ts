@@ -1,14 +1,16 @@
 async function seed() {
-  const { createDbPool, createDb, schema } = await import('./index.js');
+  const { createDbPool, createDb, schema, verifyDatabaseTarget } = await import('./index.js');
+  const { validateTestDatabase } = await import('./dbConfig.js');
+
   const testUrl = process.env.DATABASE_TEST_URL || 'postgresql://hearth@127.0.0.1:5433/hearth_test';
 
-  // Fail closed: never seed against a development database
-  const effectiveTestUrl = process.env.DATABASE_TEST_URL;
-  if (effectiveTestUrl && (effectiveTestUrl.includes('hearth_dev') || effectiveTestUrl.includes(':5432/'))) {
-    console.error('ERROR: DATABASE_TEST_URL points to a development database.');
-    console.error('Set DATABASE_TEST_URL to point to the test service (port 5433).');
-    process.exit(1);
+  // Validate using centralized validation (rejects dev DB, wrong port, etc.)
+  if (process.env.DATABASE_TEST_URL) {
+    validateTestDatabase(process.env.DATABASE_TEST_URL);
   }
+
+  // Verify target matches configuration before any mutation
+  verifyDatabaseTarget('hearth_test', 'seed');
 
   const pool = createDbPool(testUrl);
   const db = createDb(pool);

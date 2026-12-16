@@ -16,20 +16,29 @@ Prioritized backlog organized by stage.
 ## Stage 2: First Useful Household Workflow
 
 - [x] **2A.0** — Recovery and checkpoint (preserve existing Stage 2A work)
-- [ ] **2A.1A** — Database connection and test isolation — **COMPLETE**
+- [x] **2A.1A** — Database connection and test isolation — **COMPLETE**
   - Centralized `dbConfig.ts` with environment-aware URL selection
   - `NODE_ENV=test` enforcement with parsed database name validation
-  - Configuration tests: 15 test cases covering all environments
+  - Configuration tests: 16 test cases covering all environments
+- [x] **2A.1A-R1** — Independent review corrections — **COMPLETE**
+  - Eliminated module-level configuration cache (prevents env-switching defects)
+  - Replaced regex URL parsing with proper `URL` constructor validation
+  - Comprehensive test URL validation: protocol, hostname, port, database name, override params
+  - Added `verifyDatabaseTarget()` for pre-mutation safety checks
+  - Added 18 regression tests for validation cases
+  - Updated drizzle.config.ts and seed.ts to use centralized validation
+  - Fixed dbConfig.test.ts test inputs for new validation behavior
 - [ ] **2A.1B** — Migration journal integrity
   - Verify migration journal timestamp ordering between 0000 and 0001
   - Confirm migration can execute sequentially on clean database
 - [ ] **2A.1C** — Active household selection
   - Replace `getActiveHousehold()` first-record shortcut with explicit selection
   - Add session/header-based household context
-- [ ] **2A.2** — Maintenance scheduling
+- [ ] **2A.2** — Maintenance scheduling + TS18046 fix
   - Test month-end recurrence edge cases
   - Test leap day recurrence edge cases
   - Verify intervalDays calculation for all frequency modes
+  - Fix TS18046: `req.params` is of type 'unknown' at routes.ts:233 (pre-existing)
 - [ ] **2A.3** — Inventory deduction and transaction integrity
   - Verify stock deduction amounts match supplyQuantity exactly
   - Implement shopping list workflow (schema, API, UI)
