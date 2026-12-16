@@ -37,7 +37,7 @@ const journal = JSON.parse(
 );
 
 // Expected application tables from the preserved Stage 1 baseline (0000).
-const EXPECTED_TABLES = [
+export const EXPECTED_TABLES = [
   'households', 'locations', 'products', 'purchase_receipts',
   'recurring_tasks', 'shopping_lines', 'stock_balances',
   'stock_movements', 'task_occurrences',
@@ -45,7 +45,7 @@ const EXPECTED_TABLES = [
 
 // Expected foreign keys: [name, source table, target table, delete rule].
 // confdeltype: a = NO ACTION, c = CASCADE, n = SET NULL.
-const EXPECTED_FOREIGN_KEYS = [
+export const EXPECTED_FOREIGN_KEYS = [
   // Baseline (0000) — must remain intact.
   ['locations_household_id_households_id_fk', 'locations', 'households', 'c'],
   ['locations_parent_id_fk', 'locations', 'locations', 'a'],
@@ -68,7 +68,7 @@ const EXPECTED_FOREIGN_KEYS = [
 
 // Expected explicit indexes: 13 baseline (0000) + 1 candidate (0001).
 // Primary-key indexes (pkey) are implicit and checked separately via tables.
-const EXPECTED_INDEXES = [
+export const EXPECTED_INDEXES = [
   'households_name_idx',
   'locations_household_idx',
   'products_household_idx',
@@ -89,6 +89,43 @@ const checkResults = [];
 function check(label, ok, detail = '') {
   checkResults.push({ label, ok, detail });
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`);
+}
+
+// --- Fail-closed control flow (Stage 2A.1B-WP2A-R1) -----------------------
+//
+// Two classes of checks exist:
+//
+// 1. MANDATORY SAFETY PRECONDITIONS (identity, empty-database, migration
+//    history). These use mandatoryCheck(): the first failure throws
+//    MandatoryPreconditionError and IMMEDIATELY prevents any subsequent
+//    database mutation (migration execution is never reached).
+//
+// 2. POST-EXECUTION VERIFICATION ASSERTIONS (catalog shape after a migration
+//    run). These use check(): failures are collected for reporting and drive
+//    a non-zero exit, but do not need to abort the current scenario.
+//
+// Exported for the mocked regression tests in tests/.
+export class MandatoryPreconditionError extends Error {
+  constructor(checkLabel) {
+    super(`Mandatory precondition failed: ${checkLabel}`);
+    this.name = 'MandatoryPreconditionError';
+    this.checkLabel = checkLabel;
+  }
+}
+
+function mandatoryCheck(label, ok, detail = '') {
+  check(label, ok, detail);
+  if (!ok) {
+    throw new MandatoryPreconditionError(label);
+  }
+}
+
+export function getCheckResults() {
+  return checkResults.map((r) => ({ ...r }));
+}
+
+export function clearCheckResults() {
+  checkResults.length = 0;
 }
 
 function fileSha256(tag) {
@@ -338,65 +375,114 @@ function scenarioD() {
 }
 
 // ---------------------------------------------------------------------------
-// Preflight — read-only identity verification and empty-database guard
+// Mandatory safety preconditions (fail-closed)
+//
+// All mandatory checks run on the SAME pool that the scenario later uses for
+// migration execution, so identity verification cannot diverge from the
+// mutating connection. A failure throws MandatoryPreconditionError and
+// migration execution is never reached.
 // ---------------------------------------------------------------------------
 
-async function preflight() {
-  return withPool(async (pool) => {
-    const identity = (await pool.query(
-      `SELECT current_database() AS db, current_user AS usr,
-              inet_server_port() AS port, version() AS version`,
-    )).rows[0];
+export async function identityChecks(pool) {
+  const identity = (await pool.query(
+    `SELECT current_database() AS db, current_user AS usr,
+            inet_server_port() AS port, version() AS version`,
+  )).rows[0];
 
-    check('identity: connected database is hearth_migration_test',
-      identity.db === 'hearth_migration_test', `current_database()=${identity.db}`);
-    check('identity: connected user is hearth',
-      identity.usr === 'hearth', `current_user=${identity.usr}`);
-    // inet_server_port() reports the server-side listen port INSIDE the
-    // container (5432). The host-side mapping 127.0.0.1:5434 -> container
-    // 5432 is verified separately via docker inspect (see evidence).
-    check('identity: server listen port is 5432 (container-internal; host mapping 5434->5432 verified via docker inspect)',
-      String(identity.port) === '5432', `inet_server_port()=${identity.port}`);
-    check('identity: engine is PostgreSQL 16',
-      /PostgreSQL 16\./.test(identity.version), identity.version.split(',')[0]);
+  // MANDATORY: incorrect database identity prevents migration execution.
+  mandatoryCheck('identity: connected database is hearth_migration_test',
+    identity.db === 'hearth_migration_test', `current_database()=${identity.db}`);
+  mandatoryCheck('identity: connected user is hearth',
+    identity.usr === 'hearth', `current_user=${identity.usr}`);
+  // inet_server_port() reports the server-side listen port INSIDE the
+  // container (5432). The host-side mapping 127.0.0.1:5434 -> container
+  // 5432 is verified separately via docker inspect (see evidence).
+  mandatoryCheck('identity: server listen port is 5432 (container-internal; host mapping 5434->5432 verified via docker inspect)',
+    String(identity.port) === '5432', `inet_server_port()=${identity.port}`);
+  mandatoryCheck('identity: engine is PostgreSQL 16',
+    /PostgreSQL 16\./.test(identity.version), identity.version.split(',')[0]);
+}
 
-    const publicTables = (await pool.query(
-      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
-    )).rows.map((r) => r.tablename);
-    const historyExists = (await pool.query(
-      `SELECT to_regclass('drizzle.__drizzle_migrations') AS reg`,
-    )).rows[0].reg !== null;
+export async function emptyDatabaseChecks(pool) {
+  const publicTables = (await pool.query(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+  )).rows.map((r) => r.tablename);
+  const historyExists = (await pool.query(
+    `SELECT to_regclass('drizzle.__drizzle_migrations') AS reg`,
+  )).rows[0].reg !== null;
 
-    if (publicTables.length > 0 || historyExists) {
-      console.error('FAIL-CLOSE: disposable database is not empty.');
-      console.error(`  public tables: ${publicTables.join(', ') || '(none)'}`);
-      console.error(`  drizzle.__drizzle_migrations present: ${historyExists}`);
-      console.error('Reporting state and stopping; existing data was not modified.');
-      process.exitCode = 1;
-      return false;
-    }
-    check('preflight: database is empty (no application tables, no migration history)', true);
-    return true;
-  });
+  // MANDATORY: a nonempty database blocks fresh installation.
+  mandatoryCheck('preflight: database is empty (no application tables, no migration history)',
+    publicTables.length === 0 && !historyExists,
+    publicTables.length > 0
+      ? `public tables present: ${publicTables.join(', ')}`
+      : historyExists
+        ? 'drizzle.__drizzle_migrations already present'
+        : '');
+}
+
+export async function preflight(pool) {
+  await identityChecks(pool);
+  await emptyDatabaseChecks(pool);
+}
+
+function historyPreconditionChecks(rows) {
+  const expected = journal.entries.map((e) => ({
+    hash: fileSha256(e.tag),
+    created_at: String(e.when),
+  }));
+  const actual = rows.map((r) => ({
+    hash: String(r.hash),
+    created_at: String(r.created_at),
+  }));
+
+  // MANDATORY: incorrect migration history blocks repeatability execution.
+  mandatoryCheck('Scenario C precondition: migration history has exactly 2 entries',
+    actual.length === 2, `found ${actual.length}`);
+  mandatoryCheck('Scenario C precondition: history ordering matches journal',
+    JSON.stringify(actual.map((h) => h.created_at)) ===
+    JSON.stringify(expected.map((h) => h.created_at)),
+    `expected when values: ${expected.map((h) => h.created_at).join(', ')}`);
+  mandatoryCheck('Scenario C precondition: history hashes match migration SQL files',
+    JSON.stringify(actual.map((h) => h.hash)) ===
+    JSON.stringify(expected.map((h) => h.hash)),
+    'sha256 of 0000_mean_spectrum.sql and 0001_additive_stage2a.sql');
+}
+
+export async function repeatHistoryPrecondition(pool) {
+  await identityChecks(pool);
+  const rows = (await pool.query(
+    `SELECT id, hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id`,
+  )).rows;
+  historyPreconditionChecks(rows);
 }
 
 // ---------------------------------------------------------------------------
 // Scenario A — fresh installation via the installed Drizzle migrator
 // ---------------------------------------------------------------------------
 
+/**
+ * Testable core: mandatory preflight runs on the SAME pool that executes the
+ * migration. migrateFn is injected so regression tests can prove that migration
+ * execution is never reached when a mandatory precondition fails.
+ */
+export async function coreScenarioA({ pool, migrateFn }) {
+  await preflight(pool); // MANDATORY — throws on failure; migration not reached
+  await migrateFn({ migrationsFolder: MIGRATIONS_DIR });
+  // Post-execution verification (collects failures for reporting).
+  const snap = await snapshot(pool);
+  assertFreshInstall(snap);
+  return snap;
+}
+
 async function scenarioA() {
-  if (!(await preflight())) return false;
-
-  console.log(`Target: ${describeTarget(process.env.HEARTH_MIGRATION_TEST_URL)}`);
-  console.log(`Applying migrations from ${MIGRATIONS_DIR} via drizzle-orm migrate()`);
-
   await withPool(async (pool) => {
-    const db = drizzle(pool);
-    await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
-
-    const snap = await snapshot(pool);
-    assertFreshInstall(snap);
-
+    console.log(`Target: ${describeTarget(process.env.HEARTH_MIGRATION_TEST_URL)}`);
+    console.log(`Applying migrations from ${MIGRATIONS_DIR} via drizzle-orm migrate()`);
+    const snap = await coreScenarioA({
+      pool,
+      migrateFn: (config) => migrate(drizzle(pool), config),
+    });
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
     fs.writeFileSync(
       path.join(EVIDENCE_DIR, 'wp2a-scenario-a-fresh-install.json'),
@@ -404,44 +490,56 @@ async function scenarioA() {
     );
     console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
   });
-  return true;
 }
 
 // ---------------------------------------------------------------------------
 // Scenario C — repeatability: second migrate() run, before/after comparison
 // ---------------------------------------------------------------------------
 
+/**
+ * Testable core: the mandatory migration-history precondition (exactly two
+ * entries, correct ordering, correct hashes) is verified on the SAME pool that
+ * executes the second migration run. A failure throws
+ * MandatoryPreconditionError and migration execution is never reached.
+ */
+export async function coreScenarioC({ pool, migrateFn }) {
+  await repeatHistoryPrecondition(pool); // MANDATORY — throws on failure
+  const before = await snapshot(pool);
+
+  // Post-execution verification (collects failures for reporting).
+  let secondRunError = null;
+  try {
+    await migrateFn({ migrationsFolder: MIGRATIONS_DIR });
+  } catch (err) {
+    secondRunError = err;
+  }
+  check('Scenario C: second migrate() run completes without errors',
+    secondRunError === null, secondRunError ? String(secondRunError.message) : '');
+
+  const after = await snapshot(pool);
+  check('Scenario C: migration history unchanged',
+    JSON.stringify(before.history) === JSON.stringify(after.history),
+    `rows before=${before.history.length}, after=${after.history.length}`);
+  check('Scenario C: no duplicate migrations (history still exactly 2 rows)',
+    after.history.length === 2, `rows: ${after.history.length}`);
+  check('Scenario C: table set unchanged',
+    JSON.stringify(before.tables) === JSON.stringify(after.tables));
+  check('Scenario C: column metadata unchanged',
+    JSON.stringify(before.columns) === JSON.stringify(after.columns));
+  check('Scenario C: constraint metadata unchanged',
+    JSON.stringify(before.foreignKeys) === JSON.stringify(after.foreignKeys));
+  check('Scenario C: index metadata unchanged',
+    JSON.stringify(before.indexes) === JSON.stringify(after.indexes));
+
+  return { before, after };
+}
+
 async function scenarioC() {
   await withPool(async (pool) => {
-    const before = await snapshot(pool);
-    check('Scenario C precondition: fresh install state present (2 history rows)',
-      before.history.length === 2, `history rows: ${before.history.length}`);
-
-    const db = drizzle(pool);
-    let secondRunError = null;
-    try {
-      await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
-    } catch (err) {
-      secondRunError = err;
-    }
-    check('Scenario C: second migrate() run completes without errors',
-      secondRunError === null, secondRunError ? String(secondRunError.message) : '');
-
-    const after = await snapshot(pool);
-    check('Scenario C: migration history unchanged',
-      JSON.stringify(before.history) === JSON.stringify(after.history),
-      `rows before=${before.history.length}, after=${after.history.length}`);
-    check('Scenario C: no duplicate migrations (history still exactly 2 rows)',
-      after.history.length === 2, `rows: ${after.history.length}`);
-    check('Scenario C: table set unchanged',
-      JSON.stringify(before.tables) === JSON.stringify(after.tables));
-    check('Scenario C: column metadata unchanged',
-      JSON.stringify(before.columns) === JSON.stringify(after.columns));
-    check('Scenario C: constraint metadata unchanged',
-      JSON.stringify(before.foreignKeys) === JSON.stringify(after.foreignKeys));
-    check('Scenario C: index metadata unchanged',
-      JSON.stringify(before.indexes) === JSON.stringify(after.indexes));
-
+    const { before, after } = await coreScenarioC({
+      pool,
+      migrateFn: (config) => migrate(drizzle(pool), config),
+    });
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
     fs.writeFileSync(
       path.join(EVIDENCE_DIR, 'wp2a-scenario-c-repeat.json'),
@@ -453,12 +551,37 @@ async function scenarioC() {
     );
     console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-c-repeat.json');
   });
-  return true;
 }
 
 // ---------------------------------------------------------------------------
 // CLI dispatcher
 // ---------------------------------------------------------------------------
+
+/**
+ * Combined execution orchestrator: runs each step in order and STOPS after any
+ * failed scenario — whether the step threw (mandatory precondition) or merely
+ * recorded failed post-execution checks.
+ */
+export async function runCombined(steps) {
+  for (const [label, fn] of steps) {
+    console.log(`=== ${label} ===`);
+    const before = checkResults.length;
+    let threw = null;
+    try {
+      await fn();
+    } catch (err) {
+      threw = err;
+    }
+    const failedHere = checkResults.slice(before).filter((r) => !r.ok).length;
+    if (threw) {
+      console.error(`FAIL-CLOSE in "${label}": ${threw?.message ?? threw}`);
+    }
+    if (threw || failedHere > 0) {
+      return false;
+    }
+  }
+  return true;
+}
 
 async function main() {
   const command = process.argv[2] ?? 'all';
@@ -466,7 +589,9 @@ async function main() {
   try {
     switch (command) {
       case 'target-protection': ok = scenarioD(); break;
-      case 'preflight': ok = await preflight(); break;
+      case 'preflight':
+        await withPool((pool) => preflight(pool));
+        break;
       case 'migrate': ok = await scenarioA(); break;
       case 'assert-fresh':
         // Read-only: run the Scenario A catalog assertions against the current
@@ -490,12 +615,11 @@ async function main() {
         });
         break;
       case 'all':
-        console.log('=== Scenario D: target protection (config validation only) ===');
-        if (!scenarioD()) ok = false;
-        console.log('=== Scenario A: fresh installation ===');
-        if (!(await scenarioA())) ok = false;
-        console.log('=== Scenario C: repeatability ===');
-        if (!(await scenarioC())) ok = false;
+        ok = await runCombined([
+          ['Scenario D: target protection (config validation only)', scenarioD],
+          ['Scenario A: fresh installation', scenarioA],
+          ['Scenario C: repeatability', scenarioC],
+        ]);
         break;
       default:
         console.error(`Unknown subcommand: ${command}`);
@@ -514,4 +638,10 @@ async function main() {
   console.log('RESULT: PASS');
 }
 
-main();
+// Only run the CLI when this module is the entry point; regression tests import
+// the exported cores without triggering main().
+const invokedAsMain = process.argv[1] &&
+  import.meta.url === url.pathToFileURL(process.argv[1]).href;
+if (invokedAsMain) {
+  main();
+}

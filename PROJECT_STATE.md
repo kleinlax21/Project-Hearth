@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2A — isolated database verification (completed this assignment; pending independent review)
+- **Current ticket:** Stage 2A.1B-WP2A-R1 — verification runner fail-closed correction (complete; pending independent review). WP2A migration results accepted by independent review.
 - **Last updated:** 2026-12-16
 
 ## Work Log
@@ -17,7 +17,7 @@
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
 | 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
-| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |
+| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |
 
 ## Policy Updates
 
@@ -395,3 +395,38 @@ Migration history (cross-checked via read-only psql):
 ### Status
 
 WP2A **verified, pending independent review**. WP2B (upgrade with existing household data) and remaining scenarios NOT RUN, pending authorized assignment. Disposable container left running and healthy for subsequent authorized verification.
+
+---
+
+## Stage 2A.1B-WP2A-R1 — Verification Runner Fail-Closed Correction
+
+**Date:** 2026-12-16 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `cba6c50`
+**Scope:** Control-flow correction in `tools/migration-recovery/run-verification.mjs` plus mocked regression tests. **No database was contacted; no Docker container was started, stopped or modified; no real migration was executed.**
+
+### Root cause (independent review finding)
+
+`check()` recorded failed assertions without preventing subsequent database mutations: `preflight()` could return true after failed identity assertions; Scenario A used a separate pool for preflight vs migration execution; Scenario C recorded a failed history precondition but still proceeded to `migrate()`; the combined `all` command continued after an earlier scenario failed.
+
+### Corrective changes
+
+- Two check classes are now distinguished: **mandatory safety preconditions** (`mandatoryCheck` → throws `MandatoryPreconditionError`, immediately preventing mutation) vs **post-execution verification assertions** (`check`, collected for reporting and non-zero exit).
+- Identity assertions (database name, user, server port, PostgreSQL major version) are mandatory and run on the **same pool** that executes the migration (single `withPool` per scenario).
+- Nonempty database blocks fresh installation (mandatory throw).
+- Scenario C precondition is now mandatory and stronger: exactly 2 history entries **with correct ordering and correct sha256 hashes** (previously only row count, collected).
+- Combined `all` execution uses `runCombined()`, which stops after any failed scenario (throw or recorded failure).
+- Runner cores (`coreScenarioA`, `coreScenarioC`, `runCombined`) accept injected pool/migrateFn for testing; `main()` only runs when invoked directly.
+- `withPool` releases the pool in `finally` on failure paths.
+- Existing strict URL target validation (`target-guard.mjs`) preserved unchanged.
+
+### Regression tests
+
+`tools/migration-recovery/tests/run-verification.test.mjs` — Node built-in test framework (`node --test tools/migration-recovery/tests/`), mocked connections and migration execution only. **15/15 PASS**: incorrect database name, incorrect user, incorrect server port, incorrect PostgreSQL version, existing tables, existing history (fresh-install blockers); missing/incorrect-hash/incorrect-order repeatability history; incorrect identity for repeatability; combined execution stopping after a throwing scenario and after a failed-checks scenario; combined completion when all pass; happy-path migration execution for both scenarios (migration proven to run exactly once with valid preconditions and never when preconditions fail).
+
+### Verification of CLI behavior after correction
+
+- `target-protection`: 14/14 checks PASS, exit 0 (unchanged).
+- `preflight` with a port-5432 target: rejected at configuration validation (FAIL-CLOSE), exit 1, no connection attempted.
+
+### Status
+
+WP2A-R1 **complete, pending independent review**. WP2B remains pending authorized assignment.

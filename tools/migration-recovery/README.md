@@ -160,3 +160,31 @@ check originally asserted `inet_server_port() = 5434`, but that function
 reports the server-side listen port *inside* the container (5432); the check
 now asserts the container-internal port, with the host mapping
 127.0.0.1:5434→5432 verified separately via `docker inspect`.
+
+## Stage 2A.1B-WP2A-R1 — fail-closed control-flow correction
+
+Independent review identified a control-flow defect: failed assertions did not
+necessarily prevent subsequent database mutations. Corrected in
+`run-verification.mjs`:
+
+- **Mandatory safety preconditions** (database identity: name, user, server
+  port, PostgreSQL major version; empty-database guard; migration-history
+  guard including hashes and ordering) now throw
+  `MandatoryPreconditionError` and immediately prevent migration execution.
+- **Post-execution verification assertions** still collect failures for
+  reporting and drive a non-zero exit.
+- Identity and precondition verification run on the **same pool** that
+  executes the migration; `withPool` releases the pool on failure paths.
+- The combined `all` command stops after any failed scenario.
+
+Regression tests (mocked connections and migration execution only — no live
+database, no Docker changes, no real migrations):
+
+```powershell
+node --test tools/migration-recovery/tests/
+```
+
+15/15 tests pass, covering incorrect identity (name/user/port/version),
+existing tables/history blocking fresh installation, missing/incorrect/
+misordered repeatability history, combined-execution stop-after-failure, and
+successful valid preconditions allowing migration execution exactly once.

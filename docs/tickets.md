@@ -41,6 +41,10 @@ Prioritized backlog organized by stage.
     - Scenario A (fresh installation): PASS 24/24 — 9 tables, 2 history entries with correct order/hashes, 16 FKs, 14 explicit indexes, candidate columns verified against PostgreSQL catalog
     - Scenario C (repeatability): PASS 8/8 — second migrate() run applied nothing; history and schema metadata unchanged
     - Executed exclusively against authorized disposable target `hearth-migration-test` (127.0.0.1:5434); tooling in `tools/migration-recovery/` (target-guard.mjs, run-verification.mjs)
+  - [x] **2A.1B-WP2A-R1** (2026-12-16) — Verification runner fail-closed correction — **COMPLETE, PENDING INDEPENDENT REVIEW**
+    - Mandatory safety preconditions (identity, empty database, migration history with hashes/order) now throw and prevent migration execution; post-execution assertions remain collected
+    - Identity + precondition verification on the same pool as migration execution; combined `all` stops after any failed scenario; pools released on failure
+    - 15 mocked regression tests (node:test) — 15/15 PASS; no database contacted, no Docker containers touched, no real migrations executed
   - [ ] **2A.1B-WP2B** (future assignment) — Upgrade testing with existing household data; remaining scenarios
   - Verify migration journal timestamp ordering between 0000 and 0001 (active-journal timestamp fix remains uncommitted in working tree by assignment instruction)
   - Confirm migration can execute sequentially on clean database
