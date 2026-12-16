@@ -1,0 +1,44 @@
+version: "3.9"
+
+services:
+  postgres-dev:
+    image: postgres:16-alpine
+    container_name: hearth-postgres-dev
+    environment:
+      POSTGRES_DB: hearth_dev
+      POSTGRES_USER: hearth
+      POSTGRES_PASSWORD: ${HEARTH_LOCAL_DEV_DB_SECRET:?Set HEARTH_LOCAL_DEV_DB_SECRET}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - hearth-dev-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hearth -d hearth_dev"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  postgres-test:
+    image: postgres:16-alpine
+    container_name: hearth-postgres-test
+    environment:
+      POSTGRES_DB: hearth_test
+      POSTGRES_USER: hearth
+      POSTGRES_PASSWORD: ${HEARTH_LOCAL_TEST_DB_SECRET:?Set HEARTH_LOCAL_TEST_DB_SECRET}
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - hearth-test-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hearth -d hearth_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: "no"
+
+volumes:
+  hearth-dev-data:
+    name: hearth-dev-data
+  hearth-test-data:
+    name: hearth-test-data
