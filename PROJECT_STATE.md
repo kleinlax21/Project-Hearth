@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2A-R1 — verification runner fail-closed correction (complete; pending independent review). WP2A migration results accepted by independent review.
+- **Current ticket:** Stage 2A.1B-WP2A-R2 — verification runner physical-connection + combined-failure corrections (complete; pending independent review). WP2A migration results accepted by independent review.
 - **Last updated:** 2026-12-16
 
 ## Work Log
@@ -17,7 +17,7 @@
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
 | 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
-| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |
+| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete, pending independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
 
 ## Policy Updates
 
@@ -430,3 +430,30 @@ WP2A **verified, pending independent review**. WP2B (upgrade with existing house
 ### Status
 
 WP2A-R1 **complete, pending independent review**. WP2B remains pending authorized assignment.
+
+---
+
+## Stage 2A.1B-WP2A-R2 — Physical Connection Consistency + Combined Failure Handling
+
+**Date:** 2026-12-16 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `4b4d924`
+**Scope:** Two independent-review deficiencies in `tools/migration-recovery/run-verification.mjs`. **No live database connections; no Docker commands; no real migrations; no evidence content changes (see deviation note).**
+
+### Deficiency 1 — physical connection consistency
+
+Sharing a `pg.Pool` does not guarantee connection identity (`pool.query` may dispatch to any pooled connection). Corrected with explicit checkout: new `withClient()` acquires a dedicated `PoolClient` via `pool.connect()`; identity verification, mandatory preconditions, migration execution (`drizzle(client)`) and catalog inspection all use that same client; the client is released in `finally` and the pool is shut down after client release, including failure paths. Applied to mutating scenarios A and C (`coreScenarioA`/`coreScenarioC` now take `client`, not `pool`). `max: 1` was NOT substituted. `withClient` accepts an injectable pool factory so tests exercise the real connection-management code with mocks.
+
+### Deficiency 2 — combined execution failure handling
+
+`runCombined` previously ignored step return values. It now stops immediately when a step throws, returns/resolves to explicit `false`, or records failed verification checks. Successful steps returning `undefined` remain fully supported.
+
+### Regression tests
+
+Existing 15 tests preserved (adapted to the `client` injection API); 8 added — same-checked-out-client wiring (identity/preconditions/migration on one client, no pool-level dispatch), migration execution does not receive the pool, client released exactly once on success, client released exactly once on failure, pool shutdown after client release, explicit false stops combined execution, `Promise.resolve(false)` stops combined execution, undefined returns supported. **23/23 PASS** (`node --test tools/migration-recovery/tests/`), exit 0.
+
+### Deviation note
+
+A CLI sanity check (`target-protection`, config-validation only) regenerated the untracked `tools/migration-recovery/evidence/wp2a-scenario-d-target-protection.json` with a new `generatedAt`; verification content is semantically identical (14/14 ok). Scenario A/C evidence files untouched.
+
+### Status
+
+WP2A-R2 **complete, pending independent review**. WP2B remains pending authorized assignment.

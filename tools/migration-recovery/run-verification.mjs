@@ -152,6 +152,51 @@ async function withPool(fn) {
   }
 }
 
+export function createMigrationPool(target) {
+  return new pg.Pool({
+    connectionString: target.url,
+    max: 3,
+    connectionTimeoutMillis: 5000,
+    statement_timeout: 60000,
+  });
+}
+
+/**
+ * Stage 2A.1B-WP2A-R2 — explicit physical-connection checkout.
+ *
+ * Sharing a pg.Pool does NOT guarantee connection identity: pool.query may
+ * dispatch to any pooled connection. Mutating scenarios therefore acquire a
+ * dedicated PoolClient via pool.connect() and use that SAME client for
+ * identity verification, mandatory preconditions, migration execution
+ * (drizzle(client)) and catalog inspection. The client is released in
+ * finally, and the pool is shut down AFTER client release — including on
+ * failure paths. max: 1 is deliberately NOT used as a substitute for this.
+ *
+ * poolFactory is injectable for mocked regression tests; production uses
+ * createMigrationPool (real pg.Pool). No connection is made by this module
+ * when tests supply a fake pool factory.
+ */
+export async function withClient(fn, poolFactory = createMigrationPool) {
+  const target = requireTargetUrl(); // fail closed on invalid/missing config
+  const pool = poolFactory(target);
+  let client = null;
+  try {
+    client = await pool.connect();
+    return await fn(client, pool);
+  } finally {
+    if (client) {
+      try {
+        client.release();
+      } catch {
+        // A release error must not mask the primary failure; the pool is
+        // still shut down below.
+      }
+    }
+    // Pool shutdown occurs AFTER client release, including failure paths.
+    await pool.end().catch(() => {});
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Catalog snapshot (read-only) and scenario assertions
 // ---------------------------------------------------------------------------
@@ -377,10 +422,12 @@ function scenarioD() {
 // ---------------------------------------------------------------------------
 // Mandatory safety preconditions (fail-closed)
 //
-// All mandatory checks run on the SAME pool that the scenario later uses for
-// migration execution, so identity verification cannot diverge from the
-// mutating connection. A failure throws MandatoryPreconditionError and
-// migration execution is never reached.
+// All mandatory checks run on the SAME dedicated connection (PoolClient)
+// that the scenario later uses for migration execution, so identity
+// verification cannot diverge from the mutating connection. A failure
+// throws MandatoryPreconditionError and migration execution is never
+// reached. (Stage 2A.1B-WP2A-R2: the executor argument is a checked-out
+// client, not a shared pool.)
 // ---------------------------------------------------------------------------
 
 export async function identityChecks(pool) {
@@ -462,26 +509,29 @@ export async function repeatHistoryPrecondition(pool) {
 // ---------------------------------------------------------------------------
 
 /**
- * Testable core: mandatory preflight runs on the SAME pool that executes the
- * migration. migrateFn is injected so regression tests can prove that migration
- * execution is never reached when a mandatory precondition fails.
+ * Testable core: mandatory preflight runs on the SAME checked-out client that
+ * executes the migration (drizzle(client)), so connection identity cannot
+ * diverge. migrateFn is injected so regression tests can prove that migration
+ * execution is never reached when a mandatory precondition fails, and that
+ * migration execution receives the client-bound database, not the pool.
  */
-export async function coreScenarioA({ pool, migrateFn }) {
-  await preflight(pool); // MANDATORY — throws on failure; migration not reached
-  await migrateFn({ migrationsFolder: MIGRATIONS_DIR });
+export async function coreScenarioA({ client, migrateFn }) {
+  await preflight(client); // MANDATORY — throws on failure; migration not reached
+  const db = drizzle(client); // same physical connection as preflight
+  await migrateFn(db, { migrationsFolder: MIGRATIONS_DIR });
   // Post-execution verification (collects failures for reporting).
-  const snap = await snapshot(pool);
+  const snap = await snapshot(client);
   assertFreshInstall(snap);
   return snap;
 }
 
 async function scenarioA() {
-  await withPool(async (pool) => {
+  await withClient(async (client) => {
     console.log(`Target: ${describeTarget(process.env.HEARTH_MIGRATION_TEST_URL)}`);
     console.log(`Applying migrations from ${MIGRATIONS_DIR} via drizzle-orm migrate()`);
     const snap = await coreScenarioA({
-      pool,
-      migrateFn: (config) => migrate(drizzle(pool), config),
+      client,
+      migrateFn: (db, config) => migrate(db, config),
     });
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
     fs.writeFileSync(
@@ -498,25 +548,26 @@ async function scenarioA() {
 
 /**
  * Testable core: the mandatory migration-history precondition (exactly two
- * entries, correct ordering, correct hashes) is verified on the SAME pool that
- * executes the second migration run. A failure throws
- * MandatoryPreconditionError and migration execution is never reached.
+ * entries, correct ordering, correct hashes) is verified on the SAME
+ * checked-out client that executes the second migration run
+ * (drizzle(client)). A failure throws MandatoryPreconditionError and
+ * migration execution is never reached.
  */
-export async function coreScenarioC({ pool, migrateFn }) {
-  await repeatHistoryPrecondition(pool); // MANDATORY — throws on failure
-  const before = await snapshot(pool);
+export async function coreScenarioC({ client, migrateFn }) {
+  await repeatHistoryPrecondition(client); // MANDATORY — throws on failure
+  const before = await snapshot(client);
 
   // Post-execution verification (collects failures for reporting).
   let secondRunError = null;
   try {
-    await migrateFn({ migrationsFolder: MIGRATIONS_DIR });
+    await migrateFn(drizzle(client), { migrationsFolder: MIGRATIONS_DIR });
   } catch (err) {
     secondRunError = err;
   }
   check('Scenario C: second migrate() run completes without errors',
     secondRunError === null, secondRunError ? String(secondRunError.message) : '');
 
-  const after = await snapshot(pool);
+  const after = await snapshot(client);
   check('Scenario C: migration history unchanged',
     JSON.stringify(before.history) === JSON.stringify(after.history),
     `rows before=${before.history.length}, after=${after.history.length}`);
@@ -535,10 +586,10 @@ export async function coreScenarioC({ pool, migrateFn }) {
 }
 
 async function scenarioC() {
-  await withPool(async (pool) => {
+  await withClient(async (client) => {
     const { before, after } = await coreScenarioC({
-      pool,
-      migrateFn: (config) => migrate(drizzle(pool), config),
+      client,
+      migrateFn: (db, config) => migrate(db, config),
     });
     fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
     fs.writeFileSync(
@@ -558,17 +609,19 @@ async function scenarioC() {
 // ---------------------------------------------------------------------------
 
 /**
- * Combined execution orchestrator: runs each step in order and STOPS after any
- * failed scenario — whether the step threw (mandatory precondition) or merely
- * recorded failed post-execution checks.
+ * Combined execution orchestrator: runs each step in order and STOPS
+ * immediately when a step throws (mandatory precondition), returns or
+ * resolves to explicit false, or records failed verification checks.
+ * Successful steps returning undefined remain fully supported.
  */
 export async function runCombined(steps) {
   for (const [label, fn] of steps) {
     console.log(`=== ${label} ===`);
     const before = checkResults.length;
     let threw = null;
+    let returned;
     try {
-      await fn();
+      returned = await fn();
     } catch (err) {
       threw = err;
     }
@@ -576,7 +629,10 @@ export async function runCombined(steps) {
     if (threw) {
       console.error(`FAIL-CLOSE in "${label}": ${threw?.message ?? threw}`);
     }
-    if (threw || failedHere > 0) {
+    if (returned === false && !threw) {
+      console.error(`FAIL-CLOSE in "${label}": scenario returned explicit false`);
+    }
+    if (threw || returned === false || failedHere > 0) {
       return false;
     }
   }

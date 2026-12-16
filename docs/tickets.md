@@ -45,6 +45,10 @@ Prioritized backlog organized by stage.
     - Mandatory safety preconditions (identity, empty database, migration history with hashes/order) now throw and prevent migration execution; post-execution assertions remain collected
     - Identity + precondition verification on the same pool as migration execution; combined `all` stops after any failed scenario; pools released on failure
     - 15 mocked regression tests (node:test) — 15/15 PASS; no database contacted, no Docker containers touched, no real migrations executed
+  - [x] **2A.1B-WP2A-R2** (2026-12-16) — Physical connection consistency + combined failure handling — **COMPLETE, PENDING INDEPENDENT REVIEW**
+    - Mutating scenarios A/C now use explicit dedicated `PoolClient` checkout (`pool.connect()`): identity, preconditions, migration (`drizzle(client)`) and catalog inspection share one physical connection; client released in `finally`, pool ended after release on all paths
+    - `runCombined` stops on throw, explicit false return/resolve, or failed checks; undefined returns remain success-compatible
+    - 23 mocked regression tests (node:test) — 23/23 PASS; no live database, no Docker commands, no real migrations
   - [ ] **2A.1B-WP2B** (future assignment) — Upgrade testing with existing household data; remaining scenarios
   - Verify migration journal timestamp ordering between 0000 and 0001 (active-journal timestamp fix remains uncommitted in working tree by assignment instruction)
   - Confirm migration can execute sequentially on clean database

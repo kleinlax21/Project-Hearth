@@ -18,6 +18,7 @@ import {
   coreScenarioA,
   coreScenarioC,
   runCombined,
+  withClient,
   MandatoryPreconditionError,
   getCheckResults,
   clearCheckResults,
@@ -25,6 +26,12 @@ import {
   EXPECTED_FOREIGN_KEYS,
   EXPECTED_INDEXES,
 } from '../run-verification.mjs';
+
+// Config-validation-only target used to exercise withClient's pool-factory
+// injection. The target guard validates this URL string only; no connection
+// is ever made while these tests run.
+process.env.HEARTH_MIGRATION_TEST_URL =
+  'postgresql://hearth:r1_mock_only@127.0.0.1:5434/hearth_migration_test';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MIGRATIONS = path.join(HERE, '..', 'migrations');
@@ -126,13 +133,13 @@ function happyIndexRows() {
   return EXPECTED_INDEXES.map((indexname) => ({ indexname, tablename: tableFor(indexname) }));
 }
 
-function happyPool(overrides = {}) {
+function happyMatchers(overrides = {}) {
   // tables may be a static list of names or a function returning the list
   // (used to simulate tables appearing only after migration execution).
   const tablesRows = typeof overrides.tables === 'function'
     ? () => overrides.tables().map((tablename) => ({ tablename }))
     : (overrides.tables ?? EXPECTED_TABLES).map((tablename) => ({ tablename }));
-  return fakePool([
+  return [
     identityMatcher(overrides.identity ?? {}),
     regclassMatcher(overrides.historyExists ?? false),
     { match: 'FROM pg_tables', rows: tablesRows },
@@ -140,7 +147,46 @@ function happyPool(overrides = {}) {
     fkMatcher(happyFkRows()),
     indexMatcher(happyIndexRows()),
     historyMatcher(overrides.history ?? happyHistoryRows()),
-  ]);
+  ];
+}
+
+function happyPool(overrides = {}) {
+  return fakePool(happyMatchers(overrides));
+}
+
+/**
+ * Connection-management harness for R2 tests: exercises the REAL withClient
+ * (connection checkout, release, pool shutdown ordering) with an injected
+ * fake pool that hands out a tracking client. The fake pool's own query()
+ * throws if any scenario code attempts pool-level dispatch, proving the
+ * dedicated-client path is used.
+ */
+function connectionHarness(matchers) {
+  const order = [];
+  const base = fakePool(matchers);
+  const client = {
+    async query(sql) {
+      order.push('client-query');
+      return base.query(sql);
+    },
+    release() {
+      order.push('client-release');
+    },
+  };
+  const pool = {
+    async connect() {
+      order.push('connect');
+      return client;
+    },
+    async end() {
+      order.push('end');
+    },
+    async query() {
+      order.push('pool-query');
+      throw new Error('pool.query must not be used by scenario cores');
+    },
+  };
+  return { pool, client, order, base };
 }
 
 function countingMigrate(onCall) {
@@ -160,9 +206,9 @@ function failedChecks() {
 test('incorrect database name blocks fresh installation before migration', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ identity: { db: 'hearth_dev' } });
+  const client = happyPool({ identity: { db: 'hearth_dev' } });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0, 'migration execution must never be called');
@@ -171,9 +217,9 @@ test('incorrect database name blocks fresh installation before migration', async
 test('incorrect database user blocks fresh installation before migration', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ identity: { usr: 'postgres' } });
+  const client = happyPool({ identity: { usr: 'postgres' } });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -182,9 +228,9 @@ test('incorrect database user blocks fresh installation before migration', async
 test('incorrect server port blocks fresh installation before migration', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ identity: { port: 5433 } });
+  const client = happyPool({ identity: { port: 5433 } });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -193,9 +239,9 @@ test('incorrect server port blocks fresh installation before migration', async (
 test('incorrect PostgreSQL version blocks fresh installation before migration', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ identity: { version: 'PostgreSQL 15.4 on x86_64-pc-linux-musl' } });
+  const client = happyPool({ identity: { version: 'PostgreSQL 15.4 on x86_64-pc-linux-musl' } });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -208,9 +254,9 @@ test('incorrect PostgreSQL version blocks fresh installation before migration', 
 test('existing application tables block fresh installation', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ tables: ['households'] });
+  const client = happyPool({ tables: ['households'] });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -219,9 +265,9 @@ test('existing application tables block fresh installation', async () => {
 test('existing migration history blocks fresh installation', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ historyExists: true });
+  const client = happyPool({ historyExists: true });
   await assert.rejects(
-    () => coreScenarioA({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioA({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -234,9 +280,9 @@ test('existing migration history blocks fresh installation', async () => {
 test('missing repeatability history blocks migration execution', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ history: [] });
+  const client = happyPool({ history: [] });
   await assert.rejects(
-    () => coreScenarioC({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioC({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -247,9 +293,9 @@ test('incorrect migration history hash blocks repeatability execution', async ()
   const migrateState = countingMigrate();
   const bad = happyHistoryRows();
   bad[1].hash = 'deadbeef'.repeat(8);
-  const pool = happyPool({ history: bad });
+  const client = happyPool({ history: bad });
   await assert.rejects(
-    () => coreScenarioC({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioC({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -263,9 +309,9 @@ test('incorrect migration history ordering blocks repeatability execution', asyn
   const tmp = bad[0].created_at;
   bad[0].created_at = bad[1].created_at;
   bad[1].created_at = tmp;
-  const pool = happyPool({ history: bad });
+  const client = happyPool({ history: bad });
   await assert.rejects(
-    () => coreScenarioC({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioC({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -274,9 +320,9 @@ test('incorrect migration history ordering blocks repeatability execution', asyn
 test('incorrect identity blocks repeatability execution', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool({ identity: { db: 'hearth_test' } });
+  const client = happyPool({ identity: { db: 'hearth_test' } });
   await assert.rejects(
-    () => coreScenarioC({ pool, migrateFn: migrateState.fn }),
+    () => coreScenarioC({ client, migrateFn: migrateState.fn }),
     MandatoryPreconditionError,
   );
   assert.equal(migrateState.calls, 0);
@@ -305,7 +351,7 @@ test('combined execution stops after a scenario with failed checks', async () =>
   // DB), migration is "applied", but catalog assertions fail (collected).
   const badPool = happyPool({ tables: [] }); // snapshot sees zero tables
   const result = await runCombined([
-    ['scenario-A-bad-catalog', () => coreScenarioA({ pool: badPool, migrateFn: () => { calls.push('A'); } })],
+    ['scenario-A-bad-catalog', () => coreScenarioA({ client: badPool, migrateFn: () => { calls.push('A'); } })],
     ['scenario-C', () => { calls.push('C'); return Promise.resolve(); }],
   ]);
   assert.equal(result, false);
@@ -336,8 +382,8 @@ test('valid preconditions allow fresh installation migration execution', async (
   // real fresh-install flow the runner must guard.
   let applied = false;
   const migrateState = countingMigrate(() => { applied = true; });
-  const pool = happyPool({ tables: () => (applied ? EXPECTED_TABLES : []) });
-  const snap = await coreScenarioA({ pool, migrateFn: migrateState.fn });
+  const client = happyPool({ tables: () => (applied ? EXPECTED_TABLES : []) });
+  const snap = await coreScenarioA({ client, migrateFn: migrateState.fn });
   assert.equal(migrateState.calls, 1, 'migration execution must run exactly once');
   assert.equal(failedChecks().length, 0, 'all post-execution assertions must pass');
   assert.deepEqual(snap.tables, [...EXPECTED_TABLES]);
@@ -346,9 +392,141 @@ test('valid preconditions allow fresh installation migration execution', async (
 test('valid preconditions allow repeatability migration execution', async () => {
   clearCheckResults();
   const migrateState = countingMigrate();
-  const pool = happyPool();
-  const { before, after } = await coreScenarioC({ pool, migrateFn: migrateState.fn });
+  const client = happyPool();
+  const { before, after } = await coreScenarioC({ client, migrateFn: migrateState.fn });
   assert.equal(migrateState.calls, 1, 'second migration run must be invoked exactly once');
   assert.equal(failedChecks().length, 0, 'all post-execution comparisons must pass');
   assert.deepEqual(before.history, after.history);
+});
+
+// ---------------------------------------------------------------------------
+// R2 — physical connection consistency (dedicated client checkout)
+// ---------------------------------------------------------------------------
+
+test('same checked-out client performs identity checks, preconditions and migration execution', async () => {
+  clearCheckResults();
+  let applied = false;
+  const { pool, order, base } = connectionHarness(
+    happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
+  );
+  let migrateCalls = 0;
+  const snap = await withClient(
+    (client) => coreScenarioA({
+      client,
+      migrateFn: () => { migrateCalls++; applied = true; },
+    }),
+    () => pool,
+  );
+  assert.equal(migrateCalls, 1);
+  // Identity verification and all preflight queries ran through the
+  // checked-out client, never through pool-level dispatch.
+  assert.ok(base.queries.some((q) => q.includes('current_database')),
+    'identity query must be issued on the checked-out client');
+  assert.ok(!order.includes('pool-query'), 'pool.query must never be used');
+  assert.equal(order[0], 'connect');
+  assert.equal(failedChecks().length, 0);
+  assert.deepEqual(snap.tables, [...EXPECTED_TABLES]);
+});
+
+test('migration execution does not receive the pool', async () => {
+  clearCheckResults();
+  let applied = false;
+  const { pool, order } = connectionHarness(
+    happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
+  );
+  let receivedDb;
+  await withClient(
+    (client) => coreScenarioA({
+      client,
+      migrateFn: (db) => { receivedDb = db; applied = true; },
+    }),
+    () => pool,
+  );
+  assert.ok(receivedDb, 'migration execution must receive a database instance');
+  assert.notEqual(receivedDb, pool, 'migration execution must not receive the pool');
+  assert.equal(typeof receivedDb.select, 'function', 'migration execution receives the client-bound drizzle instance');
+  assert.ok(!order.includes('pool-query'), 'pool.query must never be used');
+});
+
+test('client is released exactly once on success', async () => {
+  clearCheckResults();
+  let applied = false;
+  const { pool, order } = connectionHarness(
+    happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
+  );
+  await withClient(
+    (client) => coreScenarioA({ client, migrateFn: () => { applied = true; } }),
+    () => pool,
+  );
+  assert.equal(order.filter((e) => e === 'client-release').length, 1,
+    'client released exactly once on success');
+  assert.equal(order.filter((e) => e === 'end').length, 1);
+});
+
+test('client is released exactly once on failure', async () => {
+  clearCheckResults();
+  const { pool, order } = connectionHarness(happyMatchers({ identity: { db: 'hearth_dev' } }));
+  await assert.rejects(
+    () => withClient(
+      (client) => coreScenarioA({ client, migrateFn: () => { throw new Error('migration must not run'); } }),
+      () => pool,
+    ),
+    MandatoryPreconditionError,
+  );
+  assert.equal(order.filter((e) => e === 'client-release').length, 1,
+    'client released exactly once on failure');
+  assert.equal(order.filter((e) => e === 'end').length, 1);
+});
+
+test('pool shutdown occurs after client release', async () => {
+  clearCheckResults();
+  let applied = false;
+  const { pool, order } = connectionHarness(
+    happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
+  );
+  await withClient(
+    (client) => coreScenarioA({ client, migrateFn: () => { applied = true; } }),
+    () => pool,
+  );
+  assert.ok(order.includes('client-release'), 'client release recorded');
+  assert.ok(order.includes('end'), 'pool shutdown recorded');
+  assert.ok(order.indexOf('client-release') < order.indexOf('end'),
+    'pool shutdown must follow client release');
+});
+
+// ---------------------------------------------------------------------------
+// R2 — combined execution honors explicit false returns
+// ---------------------------------------------------------------------------
+
+test('explicit false stops combined execution', async () => {
+  clearCheckResults();
+  const calls = [];
+  const result = await runCombined([
+    ['false', () => false],
+    ['next', () => { calls.push('next'); }],
+  ]);
+  assert.equal(result, false);
+  assert.deepEqual(calls, [], 'later steps must not run after an explicit false');
+});
+
+test('Promise.resolve(false) stops combined execution', async () => {
+  clearCheckResults();
+  const calls = [];
+  const result = await runCombined([
+    ['false-promise', () => Promise.resolve(false)],
+    ['next', () => { calls.push('next'); }],
+  ]);
+  assert.equal(result, false);
+  assert.deepEqual(calls, [], 'later steps must not run after a resolved false');
+});
+
+test('successful undefined returns remain supported', async () => {
+  clearCheckResults();
+  const calls = [];
+  const result = await runCombined([
+    ['undefined-async', async () => { calls.push('undefined-async'); }],
+    ['undefined-sync', () => { calls.push('undefined-sync'); }],
+  ]);
+  assert.equal(result, true);
+  assert.deepEqual(calls, ['undefined-async', 'undefined-sync']);
 });
