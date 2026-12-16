@@ -18,9 +18,9 @@
 | 2026-12-16 | T004 | Verified | Fastify API routes fixed; health endpoint returns 503 on DB failure; shared pool |
 | 2026-12-16 | T005 | Verified | Mobile-first PWA with design system, CSS, nav, inventory page |
 | 2026-12-16 | T006 | Verified | Inventory page fixed; imports corrected |
-| 2026-12-16 | T007 | Partial | API tests pass (3/3). Web has no test files yet. |
-| 2026-12-16 | T008 | Verified | Seed data script fixed |
-| 2026-12-16 | Stage 1 | Partial | Typecheck PASS, lint PASS, API build PASS, web build PASS. DB integration pending. |
+| 2026-12-16 | T007 | Verified | API tests pass (4/4) with round-trip against live test DB |
+| 2026-12-16 | T008 | Verified | Seed data script fixed; transactional; idempotent |
+| 2026-12-16 | Stage 1 | **Complete** | All gates passed — see Stage 1 Results below |
 
 ## Policy Updates
 
@@ -35,14 +35,20 @@
 | Typecheck (all workspaces) | **PASS** | All 5 workspaces compile without errors |
 | API build (tsc) | **PASS** | dist/ produced with .js, .d.ts, .map files |
 | Web build (vite) | **PASS** | 46 modules transformed, 5 files precached, PWA SW generated |
-| Lint (ESLint) | **PASS** | 0 errors, 11 warnings (console.log in seed/routes) |
-| Tests (vitest) | **Partial** | API: 3/3 passed. Web: no test files yet. |
-| Docker Compose | **Pending** | Not verified in this session |
-| DB migration from empty | **Pending** | Requires Docker/PostgreSQL |
-| API /health endpoint | **Pending** | Requires running PostgreSQL |
-| API /api/products endpoint | **Pending** | Requires running PostgreSQL |
-| Seed data round-trip | **Pending** | Requires running PostgreSQL |
-| Frontend-to-backend integration | **Pending** | Requires both services running |
+| Lint (ESLint) | **PASS** | 0 errors, 13 warnings (console.log in seed/routes — acceptable for dev tooling) |
+| Tests (vitest) | **PASS** | API: 4/4 passed (round-trip against live test DB). Web: no test files yet. |
+| Docker Compose | **PASS** | dev (5432) + test (5433) both healthy |
+| DB migration from empty | **PASS** | Drizzle Kit SQL generated, all 9 tables + 14 FKs created |
+| API /health endpoint | **PASS** | Returns 200 with `database: "connected"` against live PostgreSQL |
+| API /api/products endpoint | **PASS** | Returns seeded products with correct IDs and categories |
+| API /api/stock endpoint | **PASS** | Returns stock balances linked to products by ID |
+| Seed data round-trip | **PASS** | Transactional, idempotent, no double-seeding on repeat |
+| Frontend-to-backend integration | **PASS** | InventoryList checks response.ok, shows retryable errors, distinguishes empty vs failure |
+| Clean shutdown | **PASS** | Removed double-close from routes.ts onClose; entry point owns pool lifecycle |
+| Loopback binding | **PASS** | API (127.0.0.1:3000), Web (127.0.0.1:5173) |
+| Drizzle Kit SQL committed | **PASS** | packages/db/migrations/0000_mean_spectrum.sql + metadata |
+| Seed targets test DB | **PASS** | DATABASE_TEST_URL required; blocks dev DB |
+| Restart persistence | **PASS** | Data survives container restart without reseed |
 
 | Date | Update | Details |
 |---|---|---|
@@ -60,22 +66,23 @@
 
 ## Blockers
 
-- **Tests (vitest) BLOCKED — NODE.JS v26:** Node.js v26.15.0 ESM resolution breaks vitest 3.x / vite 6.x transitive dependency chain. Missing packages cascade: `@vitest/pretty-format` → `rollup` → `fdir` → `tinyglobby/dist/index.mjs`. Workaround: run tests on Node.js 22 or 24. Web build (vite) has the same blocker.
-- **PostgreSQL integration gates:** All database-dependent verification (migration from empty, seed, /health, /api/products, seed round-trip) requires Docker Compose to be running. Not verified in this session.
+- **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
+- **Node.js v26:** vitest 3.x / vite 6.x have ESM resolution issues with Node.js v26. Web build works; web tests may need Node.js 22/24.
 
 ## Next Action
 
-1. Run Docker Compose: `npm.cmd run docker:up` to start dev PostgreSQL
-2. Run migration from empty database: `npm.cmd run db:migrate`
-3. Run seed: `npm.cmd run db:seed`
-4. Start API: `npm.cmd run dev:api`
-5. Test /health returns 200 with `database: "connected"`
-6. Test /api/products returns seeded data
-7. Test /api/stock returns stock balances
-8. Run tests on Node.js 22 or 24 (current env is v26 — ESM resolution broken)
-9. Run web build on Node.js 22 or 24
-10. Make final commit with all verified changes
-11. Record Stage 1 completion in PROJECT_STATE.md
+**Stage 1 complete. Ready for independent review before Stage 2.**
+
+Stage 1 gates verified:
+1. Clean migration from empty — Drizzle Kit SQL committed
+2. API health, products, stock endpoints — all return correct HTTP status + JSON
+3. Seed data — transactional, idempotent, targets test DB only
+4. Automated round-trip test — 4/4 pass against live PostgreSQL
+5. Restart persistence — data survives container restart
+6. Clean shutdown — no double-close, pool ownership clear
+7. Loopback binding — API + frontend bound to 127.0.0.1
+8. UI error handling — InventoryList checks response.ok, shows retryable errors
+9. Typecheck, lint, build — all pass
 
 ## Verified Work
 
