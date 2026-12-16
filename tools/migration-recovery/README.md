@@ -72,3 +72,91 @@ Relative to the active app schema, the isolated intermediate schema:
 
 Candidate artifacts generated here are **candidates only**. They are not active
 application migrations and have not been executed against any database.
+
+---
+
+# Stage 2A.1B-WP2A — Isolated Database Verification (Fresh Install + Repeatability)
+
+**Date:** 2026-12-16 · **Status:** WP2A **verified, pending independent review**
+Scenarios executed: D (target protection), A (fresh installation), C (repeatability).
+Scenarios B (upgrade with existing data) and E remain for authorized assignments.
+
+## Verification tooling
+
+| File | Role |
+|---|---|
+| `target-guard.mjs` | Fail-closed configuration validation for the authorized isolated target. Validation only — never opens a connection, never prints credentials. |
+| `run-verification.mjs` | Verification runner with subcommands: `target-protection` (Scenario D), `preflight`, `migrate` (Scenario A), `assert-fresh`, `repeat` (Scenario C), `inspect`, `all`. |
+| `evidence/*.json` | Generated evidence snapshots (regenerable; intentionally not committed). |
+
+## Authorized target
+
+Exclusively `hearth-migration-test` — 127.0.0.1:5434 (host), database
+`hearth_migration_test`, user `hearth`, PostgreSQL 16, anonymous Docker volume
+storage (isolated from dev/test containers). The runner fails closed unless
+`HEARTH_MIGRATION_TEST_URL` passes `target-guard.mjs` validation: loopback-only
+host (exactly 127.0.0.1), port 5434, exact database and user, non-empty
+password, and no query parameters (override params are rejected). Ports 5432 /
+5433, incorrect database names, missing configuration, non-loopback destinations
+and override parameters are all rejected by configuration validation without any
+connection attempt.
+
+## Reproducible execution
+
+Start the disposable container (already running; healthy):
+
+```powershell
+docker compose -f docker-compose.migration-test.yml up -d --wait
+```
+
+Supply the target via environment variable (credentials are never logged):
+
+```powershell
+$env:HEARTH_MIGRATION_TEST_URL = 'postgresql://hearth:<password>@127.0.0.1:5434/hearth_migration_test'
+```
+
+Run the scenarios (D before A/C, per assignment):
+
+```powershell
+node tools\migration-recovery\run-verification.mjs target-protection   # Scenario D
+node tools\migration-recovery\run-verification.mjs migrate              # Scenario A (fails closed unless DB empty)
+node tools\migration-recovery\run-verification.mjs repeat               # Scenario C
+node tools\migration-recovery\run-verification.mjs inspect              # read-only catalog dump
+```
+
+The migration mechanism is the installed Drizzle ORM runtime migrator
+(`drizzle-orm/node-postgres/migrator`, drizzle-orm 0.45.4) reading
+`tools/migration-recovery/migrations/` and its journal; Drizzle records history
+in `drizzle.__drizzle_migrations` (hash + created_at). No psql application was
+used as a substitute.
+
+## WP2A results (2026-12-16)
+
+- **Scenario D — PASS (14/14):** 13 rejection cases (ports 5432/5433, wrong
+  database names, missing/empty config, non-loopback hosts, override params,
+  garbage input, wrong user, missing password) plus positive control.
+- **Scenario A — PASS (24/24):** exactly 9 application tables; exactly 2
+  history entries in correct order with sha256 hashes matching the SQL files
+  (0000 hash matches the WP1 record); 16 foreign keys (14 baseline intact +
+  2 candidate SET NULL); 14 explicit indexes (13 baseline + 1 candidate);
+  candidate columns with expected types/defaults/nullability;
+  `task_occurrences.household_id` nullable with no default; `frequency`
+  remains varchar(50); legacy columns preserved; `locations_parent_id_fk`
+  present.
+- **Scenario C — PASS (8/8):** second `migrate()` run applied nothing; history
+  remained exactly 2 rows; table/column/constraint/index metadata identical
+  before and after.
+
+Execution note (transparency): the first Scenario A runner attempt applied both
+migrations successfully but its post-migration verification query contained an
+invalid table alias (`c.confdeltype`), so the assertion step aborted after a
+successful migration. One targeted fix corrected the alias; the assertions were
+then re-run read-only via the `assert-fresh` subcommand against the resulting
+state. The database was confirmed empty before this assignment and was not
+reset at any point.
+
+A second runner-level correction was applied in the same session: the identity
+check originally asserted `inet_server_port() = 5434`, but that function
+reports the server-side listen port *inside* the container (5432); the check
+now asserts the container-internal port, with the host mapping
+127.0.0.1:5434→5432 verified separately via `docker inspect`.

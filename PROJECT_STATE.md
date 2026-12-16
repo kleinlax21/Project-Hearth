@@ -5,7 +5,8 @@
 - **Branch:** `stage-2a-maintenance-inventory`
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
-- **Current ticket:** Stage 2A.1A — Database connection and test isolation
+- **Approved WP1 baseline:** `a350068` — passed independent static review
+- **Current ticket:** Stage 2A.1B-WP2A — isolated database verification (completed this assignment; pending independent review)
 - **Last updated:** 2026-12-16
 
 ## Work Log
@@ -16,7 +17,7 @@
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
 | 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
-| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |
+| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |
 
 ## Policy Updates
 
@@ -119,7 +120,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP1 COMPLETE (candidate only) — PENDING INDEPENDENT REVIEW**. Isolated additive candidate 0001 generated under Option C (`tools/migration-recovery/`); no database execution performed. WP2 (disposable-database execution, scenarios A–E) requires an authorized assignment. Earlier handoff below retains original attempt history.
+- **Stage 2A.1B:** **WP2A VERIFIED — PENDING INDEPENDENT REVIEW**. Isolated database verification executed against the authorized disposable target only (`hearth-migration-test`, 127.0.0.1:5434, `hearth_migration_test`): Scenario D (target protection, config-validation rejections) 14/14 PASS; Scenario A (fresh installation via installed Drizzle migrator) 24/24 PASS; Scenario C (repeatability, second run) 8/8 PASS. WP2B (upgrade with existing household data) and remaining scenarios remain pending authorized assignment. Earlier handoff below retains original attempt history.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -353,3 +354,44 @@ schema that should be reconciled in a later, authorized assignment:
   not enforce final household ownership constraints before the backfill".
 - Reconciliation path for the three active-schema drifts above.
 - Active migration journal timestamp fix remains uncommitted by instruction.
+
+---
+
+## Stage 2A.1B-WP2A — Isolated Database Verification (Scenarios D, A, C)
+
+**Date:** 2026-12-16 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `a350068` (approved WP1 baseline)
+**Scope:** Verification only. No 0002/0003 generated; no candidate 0000/0001 artifacts modified; no active application schema/migrations touched; no dependencies changed.
+
+### Authorized target and isolation evidence
+
+- Container `hearth-migration-test` (postgres:16-alpine), healthy; port binding `127.0.0.1:5434->5432/tcp` verified via `docker inspect`.
+- Storage: anonymous Docker volume (`/var/lib/postgresql/data`), isolated from `hearth-postgres-dev` (5432) and `hearth-postgres-test` (5433); neither was contacted, inspected via SQL, modified, stopped or removed.
+- Read-only pre-migration identity query confirmed `current_database()=hearth_migration_test`, `current_user=hearth`, engine PostgreSQL 16.16.
+- Pre-assignment database state confirmed EMPTY (no public tables, no `drizzle.__drizzle_migrations`). No reset was performed at any point.
+
+### Tooling created (tools/migration-recovery/)
+
+- `target-guard.mjs` — fail-closed configuration validator (loopback-only host, port 5434, exact database/user, no query params). Validation only; never connects.
+- `run-verification.mjs` — runner with subcommands `target-protection` (D), `preflight`, `migrate` (A), `assert-fresh`, `repeat` (C), `inspect`, `all`. Target supplied exclusively via `HEARTH_MIGRATION_TEST_URL`; fails closed on missing/invalid config.
+- Evidence JSON written to `tools/migration-recovery/evidence/` (regenerable; not committed).
+
+### Results
+
+| Scenario | Result | Evidence |
+|---|---|---|
+| D — target protection | **PASS 14/14** | 13 rejection cases (5432, 5433, hearth_dev, hearth_test, missing, empty, non-loopback ×2, override params ×2, garbage, wrong user, missing password) + positive control; config validation only, no connections attempted |
+| A — fresh installation | **PASS 24/24** | 9 tables; 2 history entries, correct order, hashes = sha256 of SQL files; 16 FKs (14 baseline intact + 2 candidate SET NULL); 14 explicit indexes; candidate columns/types/defaults/nullability verified; `task_occurrences.household_id` nullable, no default; `frequency` varchar(50); legacy columns preserved; `locations_parent_id_fk` present |
+| C — repeatability | **PASS 8/8** | Second `migrate()` run: no errors, history unchanged (2 rows), tables/columns/constraints/indexes identical before vs after |
+
+Migration history (cross-checked via read-only psql):
+`1 | 7191e76b…e55a37 | 1797448172558` (0000_mean_spectrum — matches WP1 SHA-256 record),
+`2 | 49f21b66…c7760a38 | 1797457735859` (0001_additive_stage2a).
+
+### Runner defects found and fixed during verification (one targeted fix each)
+
+1. FK catalog query used an invalid table alias (`c.confdeltype` vs alias `con`) — fixed; the first attempt's `migrate()` execution itself succeeded, assertions re-run read-only via `assert-fresh`.
+2. Identity check asserted `inet_server_port()=5434`; that function reports the container-internal listen port (5432) — check corrected; host mapping 5434→5432 verified via `docker inspect`.
+
+### Status
+
+WP2A **verified, pending independent review**. WP2B (upgrade with existing household data) and remaining scenarios NOT RUN, pending authorized assignment. Disposable container left running and healthy for subsequent authorized verification.

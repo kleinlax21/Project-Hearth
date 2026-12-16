@@ -36,7 +36,12 @@ Prioritized backlog organized by stage.
     - Second generation run: no schema changes, no new artifacts (idempotent)
     - **No database execution performed** — this is a generation/static-inspection result only
     - Pending independent review before WP2 (disposable-database execution, scenarios A–E)
-  - [ ] **2A.1B-WP2** (future assignment) — Execute candidate sequence on disposable database; scenarios A–E
+  - [x] **2A.1B-WP2A** (2026-12-16) — Isolated database verification — **VERIFIED, PENDING INDEPENDENT REVIEW**
+    - Scenario D (target protection): PASS 14/14 — config-validation rejections for ports 5432/5433, wrong DB names, missing config, non-loopback hosts, override params; no connections attempted
+    - Scenario A (fresh installation): PASS 24/24 — 9 tables, 2 history entries with correct order/hashes, 16 FKs, 14 explicit indexes, candidate columns verified against PostgreSQL catalog
+    - Scenario C (repeatability): PASS 8/8 — second migrate() run applied nothing; history and schema metadata unchanged
+    - Executed exclusively against authorized disposable target `hearth-migration-test` (127.0.0.1:5434); tooling in `tools/migration-recovery/` (target-guard.mjs, run-verification.mjs)
+  - [ ] **2A.1B-WP2B** (future assignment) — Upgrade testing with existing household data; remaining scenarios
   - Verify migration journal timestamp ordering between 0000 and 0001 (active-journal timestamp fix remains uncommitted in working tree by assignment instruction)
   - Confirm migration can execute sequentially on clean database
 - [ ] **2A.1C** — Active household selection

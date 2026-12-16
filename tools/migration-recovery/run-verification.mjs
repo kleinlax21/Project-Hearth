@@ -1,0 +1,517 @@
+#!/usr/bin/env node
+/**
+ * Stage 2A.1B-WP2A — Isolated migration verification runner.
+ *
+ * Runs ONLY against the authorized disposable target validated by
+ * target-guard.mjs (127.0.0.1:5434/hearth_migration_test, user hearth).
+ * The runner fails closed: any validation error, connection failure, or
+ * unexpected catalog state aborts with a non-zero exit code.
+ *
+ * Subcommands:
+ *   target-protection  Scenario D — config-validation rejection matrix (no connections)
+ *   preflight           read-only identity + empty-database check
+ *   migrate             Scenario A — fresh install via Drizzle migrate() + catalog assertions
+ *   repeat              Scenario C — second migrate() run; before/after catalog comparison
+ *   inspect             catalog snapshot dump (read-only)
+ *   all                 target-protection, then migrate, then repeat (D before A/C)
+ *
+ * The target URL is supplied exclusively via HEARTH_MIGRATION_TEST_URL.
+ * Credentials are never printed.
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import process from 'node:process';
+import url from 'node:url';
+import pg from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { migrate } from 'drizzle-orm/node-postgres/migrator';
+import { validateMigrationTestTarget, describeTarget } from './target-guard.mjs';
+
+const HERE = path.dirname(url.fileURLToPath(import.meta.url));
+const MIGRATIONS_DIR = path.join(HERE, 'migrations');
+const EVIDENCE_DIR = path.join(HERE, 'evidence');
+
+const journal = JSON.parse(
+  fs.readFileSync(path.join(MIGRATIONS_DIR, 'meta', '_journal.json'), 'utf8'),
+);
+
+// Expected application tables from the preserved Stage 1 baseline (0000).
+const EXPECTED_TABLES = [
+  'households', 'locations', 'products', 'purchase_receipts',
+  'recurring_tasks', 'shopping_lines', 'stock_balances',
+  'stock_movements', 'task_occurrences',
+].sort();
+
+// Expected foreign keys: [name, source table, target table, delete rule].
+// confdeltype: a = NO ACTION, c = CASCADE, n = SET NULL.
+const EXPECTED_FOREIGN_KEYS = [
+  // Baseline (0000) — must remain intact.
+  ['locations_household_id_households_id_fk', 'locations', 'households', 'c'],
+  ['locations_parent_id_fk', 'locations', 'locations', 'a'],
+  ['products_household_id_households_id_fk', 'products', 'households', 'c'],
+  ['purchase_receipts_household_id_households_id_fk', 'purchase_receipts', 'households', 'c'],
+  ['purchase_receipts_shopping_line_id_shopping_lines_id_fk', 'purchase_receipts', 'shopping_lines', 'c'],
+  ['recurring_tasks_household_id_households_id_fk', 'recurring_tasks', 'households', 'c'],
+  ['shopping_lines_household_id_households_id_fk', 'shopping_lines', 'households', 'c'],
+  ['shopping_lines_product_id_products_id_fk', 'shopping_lines', 'products', 'n'],
+  ['stock_balances_product_id_products_id_fk', 'stock_balances', 'products', 'c'],
+  ['stock_balances_location_id_locations_id_fk', 'stock_balances', 'locations', 'c'],
+  ['stock_movements_household_id_households_id_fk', 'stock_movements', 'households', 'c'],
+  ['stock_movements_product_id_products_id_fk', 'stock_movements', 'products', 'c'],
+  ['stock_movements_location_id_locations_id_fk', 'stock_movements', 'locations', 'n'],
+  ['task_occurrences_task_id_recurring_tasks_id_fk', 'task_occurrences', 'recurring_tasks', 'c'],
+  // Candidate 0001 — additive.
+  ['recurring_tasks_supply_product_fk', 'recurring_tasks', 'products', 'n'],
+  ['recurring_tasks_supply_location_fk', 'recurring_tasks', 'locations', 'n'],
+].sort((a, b) => (a[0] < b[0] ? -1 : 1));
+
+// Expected explicit indexes: 13 baseline (0000) + 1 candidate (0001).
+// Primary-key indexes (pkey) are implicit and checked separately via tables.
+const EXPECTED_INDEXES = [
+  'households_name_idx',
+  'locations_household_idx',
+  'products_household_idx',
+  'products_barcode_idx',
+  'purchase_receipts_household_idx',
+  'recurring_tasks_household_idx',
+  'shopping_lines_household_idx',
+  'stock_balances_product_location',
+  'stock_movements_household_idx',
+  'stock_movements_product_idx',
+  'stock_movements_operation_idx',
+  'task_occurrences_task_idx',
+  'task_occurrences_operation_idx',
+  'task_occurrences_household_idx',
+].sort();
+
+const checkResults = [];
+function check(label, ok, detail = '') {
+  checkResults.push({ label, ok, detail });
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`);
+}
+
+function fileSha256(tag) {
+  const buf = fs.readFileSync(path.join(MIGRATIONS_DIR, `${tag}.sql`));
+  return crypto.createHash('sha256').update(buf.toString()).digest('hex');
+}
+
+function requireTargetUrl() {
+  return validateMigrationTestTarget(process.env.HEARTH_MIGRATION_TEST_URL);
+}
+
+async function withPool(fn) {
+  const target = requireTargetUrl(); // fail closed on invalid/missing config
+  const pool = new pg.Pool({
+    connectionString: target.url,
+    max: 3,
+    connectionTimeoutMillis: 5000,
+    statement_timeout: 60000,
+  });
+  try {
+    return await fn(pool);
+  } finally {
+    await pool.end().catch(() => {});
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Catalog snapshot (read-only) and scenario assertions
+// ---------------------------------------------------------------------------
+
+async function snapshot(pool) {
+  const tables = (await pool.query(
+    `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+  )).rows.map((r) => r.tablename);
+
+  const columns = (await pool.query(
+    `SELECT table_name, column_name, data_type, character_maximum_length,
+            column_default, is_nullable
+       FROM information_schema.columns
+      WHERE table_schema = 'public'
+      ORDER BY table_name, ordinal_position`,
+  )).rows;
+
+  const foreignKeys = (await pool.query(
+    `SELECT con.conname, s.relname AS source_table, t.relname AS target_table,
+            con.confdeltype
+       FROM pg_constraint con
+       JOIN pg_class s ON con.conrelid = s.oid
+       JOIN pg_class t ON con.confrelid = t.oid
+       JOIN pg_namespace ns ON con.connamespace = ns.oid
+      WHERE ns.nspname = 'public' AND con.contype = 'f'
+      ORDER BY con.conname`,
+  )).rows;
+
+  const indexes = (await pool.query(
+    `SELECT indexname, tablename FROM pg_indexes
+      WHERE schemaname = 'public' ORDER BY indexname`,
+  )).rows;
+
+  const history = (await pool.query(
+    `SELECT id, hash, created_at FROM drizzle.__drizzle_migrations ORDER BY id`,
+  )).rows;
+
+  return { tables, columns, foreignKeys, indexes, history };
+}
+
+function assertFreshInstall(snap) {
+  // 1. Exactly the nine expected application tables exist (and nothing else).
+  check('tables: exactly 9 expected application tables',
+    JSON.stringify(snap.tables) === JSON.stringify(EXPECTED_TABLES),
+    `found: ${snap.tables.join(', ') || '(none)'}`);
+
+  // 2. Migration history: exactly two entries, correct order and hashes.
+  const expectedHistory = journal.entries.map((e) => ({
+    hash: fileSha256(e.tag),
+    created_at: String(e.when),
+  }));
+  const actualHistory = snap.history.map((r) => ({
+    hash: String(r.hash),
+    created_at: String(r.created_at),
+  }));
+  check('history: exactly 2 entries', actualHistory.length === 2,
+    `found ${actualHistory.length}`);
+  check('history: created_at ordering matches journal (0000 then 0001)',
+    JSON.stringify(actualHistory.map((h) => h.created_at)) ===
+    JSON.stringify(expectedHistory.map((h) => h.created_at)),
+    `journal when: ${expectedHistory.map((h) => h.created_at).join(', ')}`);
+  check('history: recorded hashes match sha256 of migration SQL files',
+    JSON.stringify(actualHistory.map((h) => h.hash)) ===
+    JSON.stringify(expectedHistory.map((h) => h.hash)),
+    'sha256 of 0000_mean_spectrum.sql and 0001_additive_stage2a.sql');
+
+  // 3. Foreign keys: exact expected set, no duplicates, baseline intact.
+  const actualFks = snap.foreignKeys
+    .map((r) => [r.conname, r.source_table, r.target_table, r.confdeltype])
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1));
+  const missingFks = EXPECTED_FOREIGN_KEYS.filter(
+    (e) => !actualFks.some((a) => a[0] === e[0] && a[1] === e[1] && a[2] === e[2] && a[3] === e[3]),
+  );
+  const extraFks = actualFks.filter(
+    (a) => !EXPECTED_FOREIGN_KEYS.some((e) => e[0] === a[0]),
+  );
+  check('constraints: all 16 expected foreign keys present (14 baseline + 2 candidate)',
+    missingFks.length === 0,
+    missingFks.length ? `missing: ${missingFks.map((f) => f[0]).join(', ')}` : '');
+  check('constraints: no unexpected or duplicate foreign keys',
+    extraFks.length === 0 && new Set(actualFks.map((f) => f[0])).size === actualFks.length,
+    extraFks.length ? `unexpected: ${extraFks.map((f) => f[0]).join(', ')}` : '');
+
+  const ruleName = (r) => (r === 'n' ? 'SET NULL' : r === 'a' ? 'NO ACTION' : r === 'c' ? 'CASCADE' : r);
+  for (const [name, src, tgt, rule] of [
+    ['recurring_tasks_supply_product_fk', 'recurring_tasks', 'products', 'n'],
+    ['recurring_tasks_supply_location_fk', 'recurring_tasks', 'locations', 'n'],
+    ['locations_parent_id_fk', 'locations', 'locations', 'a'],
+  ]) {
+    const found = snap.foreignKeys.find((r) => r.conname === name);
+    check(`constraint: ${name} (${src} -> ${tgt}, ON DELETE ${ruleName(rule)})`,
+      !!found && found.source_table === src && found.target_table === tgt && found.confdeltype === rule,
+      found ? `confdeltype=${found.confdeltype} (${ruleName(found.confdeltype)})` : 'absent');
+  }
+
+  // 4. Indexes: exact expected explicit set (13 baseline + 1 candidate).
+  const actualIdx = snap.indexes
+    .map((r) => r.indexname)
+    .filter((n) => !n.endsWith('_pkey'))
+    .sort();
+  const missingIdx = EXPECTED_INDEXES.filter((n) => !actualIdx.includes(n));
+  const extraIdx = actualIdx.filter((n) => !EXPECTED_INDEXES.includes(n));
+  check('indexes: all 14 expected explicit indexes present',
+    missingIdx.length === 0, missingIdx.length ? `missing: ${missingIdx.join(', ')}` : '');
+  check('indexes: no unexpected or duplicate explicit indexes',
+    extraIdx.length === 0 && new Set(actualIdx).size === actualIdx.length,
+    extraIdx.length ? `unexpected: ${extraIdx.join(', ')}` : '');
+  check('index: task_occurrences_household_idx exists',
+    snap.indexes.some((r) => r.indexname === 'task_occurrences_household_idx'));
+
+  // 5. Column-level expectations.
+  const col = (table, name) =>
+    snap.columns.find((c) => c.table_name === table && c.column_name === name);
+
+  const it = col('recurring_tasks', 'interval_days');
+  check('column: recurring_tasks.interval_days integer DEFAULT 1 NOT NULL',
+    it && it.data_type === 'integer' && it.column_default === '1' && it.is_nullable === 'NO',
+    it ? `${it.data_type} default=${it.column_default} nullable=${it.is_nullable}` : 'absent');
+
+  const sm = col('recurring_tasks', 'start_mode');
+  check("column: recurring_tasks.start_mode varchar(20) DEFAULT 'date' NOT NULL",
+    sm && sm.data_type === 'character varying' && sm.character_maximum_length === 20 &&
+    sm.column_default === "'date'::character varying" && sm.is_nullable === 'NO',
+    sm ? `${sm.data_type}(${sm.character_maximum_length}) default=${sm.column_default} nullable=${sm.is_nullable}` : 'absent');
+
+  const sd = col('recurring_tasks', 'start_date');
+  check('column: recurring_tasks.start_date timestamp nullable, no default',
+    sd && sd.data_type === 'timestamp without time zone' && sd.is_nullable === 'YES' &&
+    sd.column_default === null,
+    sd ? `${sd.data_type} nullable=${sd.is_nullable} default=${sd.column_default}` : 'absent');
+
+  for (const name of ['supply_product_id', 'supply_location_id']) {
+    const c = col('recurring_tasks', name);
+    check(`column: recurring_tasks.${name} uuid nullable, no default`,
+      c && c.data_type === 'uuid' && c.is_nullable === 'YES' && c.column_default === null,
+      c ? `${c.data_type} nullable=${c.is_nullable} default=${c.column_default}` : 'absent');
+  }
+
+  const sq = col('recurring_tasks', 'supply_quantity');
+  check('column: recurring_tasks.supply_quantity integer DEFAULT 1 NOT NULL',
+    sq && sq.data_type === 'integer' && sq.column_default === '1' && sq.is_nullable === 'NO',
+    sq ? `${sq.data_type} default=${sq.column_default} nullable=${sq.is_nullable}` : 'absent');
+
+  const th = col('stock_balances', 'threshold');
+  check('column: stock_balances.threshold integer DEFAULT 0 NOT NULL',
+    th && th.data_type === 'integer' && th.column_default === '0' && th.is_nullable === 'NO',
+    th ? `${th.data_type} default=${th.column_default} nullable=${th.is_nullable}` : 'absent');
+
+  const ho = col('task_occurrences', 'household_id');
+  check('column: task_occurrences.household_id uuid nullable, no placeholder default',
+    ho && ho.data_type === 'uuid' && ho.is_nullable === 'YES' && ho.column_default === null,
+    ho ? `${ho.data_type} nullable=${ho.is_nullable} default=${ho.column_default}` : 'absent');
+
+  const fq = col('recurring_tasks', 'frequency');
+  check('column: recurring_tasks.frequency remains varchar(50) NOT NULL',
+    fq && fq.data_type === 'character varying' && fq.character_maximum_length === 50 &&
+    fq.is_nullable === 'NO',
+    fq ? `${fq.data_type}(${fq.character_maximum_length}) nullable=${fq.is_nullable}` : 'absent');
+
+  for (const name of ['due_date', 'next_due_date', 'supply_requirement_id']) {
+    const c = col('recurring_tasks', name);
+    check(`legacy column preserved: recurring_tasks.${name}`, !!c,
+      c ? `${c.data_type} nullable=${c.is_nullable}` : 'absent');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario D — target protection (configuration validation only, no connects)
+// ---------------------------------------------------------------------------
+
+function scenarioD() {
+  const cases = [
+    ['reject port 5432 (dev)', 'postgresql://hearth:pw@127.0.0.1:5432/hearth_migration_test', 'UNEXPECTED_PORT'],
+    ['reject port 5433 (test)', 'postgresql://hearth:pw@127.0.0.1:5433/hearth_migration_test', 'UNEXPECTED_PORT'],
+    ['reject database hearth_dev', 'postgresql://hearth:pw@127.0.0.1:5434/hearth_dev', 'UNEXPECTED_DATABASE'],
+    ['reject database hearth_test', 'postgresql://hearth:pw@127.0.0.1:5434/hearth_test', 'UNEXPECTED_DATABASE'],
+    ['reject missing configuration', undefined, 'MISSING_CONFIG'],
+    ['reject empty configuration', '', 'MISSING_CONFIG'],
+    ['reject non-loopback host (LAN)', 'postgresql://hearth:pw@192.168.1.50:5434/hearth_migration_test', 'NON_LOOPBACK_HOST'],
+    ['reject non-loopback host (name)', 'postgresql://hearth:pw@database.example.com:5434/hearth_migration_test', 'NON_LOOPBACK_HOST'],
+    ['reject override param host', 'postgresql://hearth:pw@127.0.0.1:5434/hearth_migration_test?host=127.0.0.1:5432', 'OVERRIDE_PARAMS'],
+    ['reject override param dbname', 'postgresql://hearth:pw@127.0.0.1:5434/hearth_migration_test?dbname=hearth_dev', 'OVERRIDE_PARAMS'],
+    ['reject garbage string', 'not-a-url', 'INVALID_URL'],
+    ['reject unexpected user', 'postgresql://postgres:pw@127.0.0.1:5434/hearth_migration_test', 'UNEXPECTED_USER'],
+    ['reject missing password', 'postgresql://hearth@127.0.0.1:5434/hearth_migration_test', 'MISSING_PASSWORD'],
+  ];
+
+  const results = [];
+  for (const [label, candidate, expectedReason] of cases) {
+    let reason = null;
+    try {
+      validateMigrationTestTarget(candidate);
+    } catch (err) {
+      reason = err.reason;
+    }
+    const ok = reason === expectedReason;
+    results.push({ label, expectedReason, actualReason: reason, ok });
+    check(`Scenario D: ${label}`, ok, ok ? `rejected with ${reason}` : `expected ${expectedReason}, got ${reason}`);
+  }
+
+  // Positive control: the authorized target must validate.
+  const authorized = `postgresql://hearth:${process.env.HEARTH_MIGRATION_TEST_PASSWORD ?? 'pw'}@127.0.0.1:5434/hearth_migration_test`;
+  let positiveOk = false;
+  let positiveDetail = 'validation did not throw';
+  try {
+    const t = validateMigrationTestTarget(authorized);
+    positiveOk = t.database === 'hearth_migration_test' && t.port === '5434';
+    if (!positiveOk) positiveDetail = 'validated descriptor mismatch';
+  } catch (err) {
+    positiveDetail = `unexpected rejection: ${err.reason}`;
+  }
+  check('Scenario D: authorized target validates', positiveOk, positiveDetail);
+  results.push({ label: 'authorized target validates', ok: positiveOk });
+
+  fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+  fs.writeFileSync(
+    path.join(EVIDENCE_DIR, 'wp2a-scenario-d-target-protection.json'),
+    JSON.stringify({ generatedAt: new Date().toISOString(), results }, null, 2),
+  );
+  return results.every((r) => r.ok);
+}
+
+// ---------------------------------------------------------------------------
+// Preflight — read-only identity verification and empty-database guard
+// ---------------------------------------------------------------------------
+
+async function preflight() {
+  return withPool(async (pool) => {
+    const identity = (await pool.query(
+      `SELECT current_database() AS db, current_user AS usr,
+              inet_server_port() AS port, version() AS version`,
+    )).rows[0];
+
+    check('identity: connected database is hearth_migration_test',
+      identity.db === 'hearth_migration_test', `current_database()=${identity.db}`);
+    check('identity: connected user is hearth',
+      identity.usr === 'hearth', `current_user=${identity.usr}`);
+    // inet_server_port() reports the server-side listen port INSIDE the
+    // container (5432). The host-side mapping 127.0.0.1:5434 -> container
+    // 5432 is verified separately via docker inspect (see evidence).
+    check('identity: server listen port is 5432 (container-internal; host mapping 5434->5432 verified via docker inspect)',
+      String(identity.port) === '5432', `inet_server_port()=${identity.port}`);
+    check('identity: engine is PostgreSQL 16',
+      /PostgreSQL 16\./.test(identity.version), identity.version.split(',')[0]);
+
+    const publicTables = (await pool.query(
+      `SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename`,
+    )).rows.map((r) => r.tablename);
+    const historyExists = (await pool.query(
+      `SELECT to_regclass('drizzle.__drizzle_migrations') AS reg`,
+    )).rows[0].reg !== null;
+
+    if (publicTables.length > 0 || historyExists) {
+      console.error('FAIL-CLOSE: disposable database is not empty.');
+      console.error(`  public tables: ${publicTables.join(', ') || '(none)'}`);
+      console.error(`  drizzle.__drizzle_migrations present: ${historyExists}`);
+      console.error('Reporting state and stopping; existing data was not modified.');
+      process.exitCode = 1;
+      return false;
+    }
+    check('preflight: database is empty (no application tables, no migration history)', true);
+    return true;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Scenario A — fresh installation via the installed Drizzle migrator
+// ---------------------------------------------------------------------------
+
+async function scenarioA() {
+  if (!(await preflight())) return false;
+
+  console.log(`Target: ${describeTarget(process.env.HEARTH_MIGRATION_TEST_URL)}`);
+  console.log(`Applying migrations from ${MIGRATIONS_DIR} via drizzle-orm migrate()`);
+
+  await withPool(async (pool) => {
+    const db = drizzle(pool);
+    await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+
+    const snap = await snapshot(pool);
+    assertFreshInstall(snap);
+
+    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(EVIDENCE_DIR, 'wp2a-scenario-a-fresh-install.json'),
+      JSON.stringify({ generatedAt: new Date().toISOString(), snapshot: snap }, null, 2),
+    );
+    console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+  });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Scenario C — repeatability: second migrate() run, before/after comparison
+// ---------------------------------------------------------------------------
+
+async function scenarioC() {
+  await withPool(async (pool) => {
+    const before = await snapshot(pool);
+    check('Scenario C precondition: fresh install state present (2 history rows)',
+      before.history.length === 2, `history rows: ${before.history.length}`);
+
+    const db = drizzle(pool);
+    let secondRunError = null;
+    try {
+      await migrate(db, { migrationsFolder: MIGRATIONS_DIR });
+    } catch (err) {
+      secondRunError = err;
+    }
+    check('Scenario C: second migrate() run completes without errors',
+      secondRunError === null, secondRunError ? String(secondRunError.message) : '');
+
+    const after = await snapshot(pool);
+    check('Scenario C: migration history unchanged',
+      JSON.stringify(before.history) === JSON.stringify(after.history),
+      `rows before=${before.history.length}, after=${after.history.length}`);
+    check('Scenario C: no duplicate migrations (history still exactly 2 rows)',
+      after.history.length === 2, `rows: ${after.history.length}`);
+    check('Scenario C: table set unchanged',
+      JSON.stringify(before.tables) === JSON.stringify(after.tables));
+    check('Scenario C: column metadata unchanged',
+      JSON.stringify(before.columns) === JSON.stringify(after.columns));
+    check('Scenario C: constraint metadata unchanged',
+      JSON.stringify(before.foreignKeys) === JSON.stringify(after.foreignKeys));
+    check('Scenario C: index metadata unchanged',
+      JSON.stringify(before.indexes) === JSON.stringify(after.indexes));
+
+    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(EVIDENCE_DIR, 'wp2a-scenario-c-repeat.json'),
+      JSON.stringify({
+        generatedAt: new Date().toISOString(),
+        before, after,
+        identical: JSON.stringify(before) === JSON.stringify(after),
+      }, null, 2),
+    );
+    console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-c-repeat.json');
+  });
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// CLI dispatcher
+// ---------------------------------------------------------------------------
+
+async function main() {
+  const command = process.argv[2] ?? 'all';
+  let ok = true;
+  try {
+    switch (command) {
+      case 'target-protection': ok = scenarioD(); break;
+      case 'preflight': ok = await preflight(); break;
+      case 'migrate': ok = await scenarioA(); break;
+      case 'assert-fresh':
+        // Read-only: run the Scenario A catalog assertions against the current
+        // database state without executing any migration.
+        await withPool(async (pool) => {
+          const snap = await snapshot(pool);
+          assertFreshInstall(snap);
+          fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
+          fs.writeFileSync(
+            path.join(EVIDENCE_DIR, 'wp2a-scenario-a-fresh-install.json'),
+            JSON.stringify({ generatedAt: new Date().toISOString(), snapshot: snap }, null, 2),
+          );
+          console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+        });
+        break;
+      case 'repeat': ok = await scenarioC(); break;
+      case 'inspect':
+        await withPool(async (pool) => {
+          const snap = await snapshot(pool);
+          console.log(JSON.stringify(snap, null, 2));
+        });
+        break;
+      case 'all':
+        console.log('=== Scenario D: target protection (config validation only) ===');
+        if (!scenarioD()) ok = false;
+        console.log('=== Scenario A: fresh installation ===');
+        if (!(await scenarioA())) ok = false;
+        console.log('=== Scenario C: repeatability ===');
+        if (!(await scenarioC())) ok = false;
+        break;
+      default:
+        console.error(`Unknown subcommand: ${command}`);
+        process.exit(2);
+    }
+  } catch (err) {
+    console.error(`FAIL-CLOSE: ${err?.message ?? err}`);
+    ok = false;
+  }
+  const failed = checkResults.filter((r) => !r.ok);
+  console.log(`\nChecks: ${checkResults.length - failed.length} passed, ${failed.length} failed.`);
+  if (!ok || failed.length > 0) {
+    console.error('RESULT: FAIL');
+    process.exit(1);
+  }
+  console.log('RESULT: PASS');
+}
+
+main();
