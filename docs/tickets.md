@@ -15,14 +15,33 @@ Prioritized backlog organized by stage.
 
 ## Stage 2: First Useful Household Workflow
 
-- [ ] **T010** — Recurring task model and occurrence generation
-- [ ] **T011** — Filter product → shopping list workflow
-- [ ] **T012** — Stock deduction on task completion
-- [ ] **T013** — Idempotent completion with race condition test
-- [ ] **T014** — Shopping list and purchase receipt
-- [ ] **T015** — Receive stock from purchase
-- [ ] **T016** — Today screen and Tasks mobile page
-- [ ] **T017** — Stock reconciliation for insufficient inventory
+- [x] **2A.0** — Recovery and checkpoint (preserve existing Stage 2A work)
+- [ ] **2A.1** — Database isolation and migration integrity
+  - Fix test database default in `routes.stage2a.test.ts` to use `DATABASE_TEST_URL`
+  - Verify migration journal timestamp ordering between 0000 and 0001
+  - Confirm migration can execute sequentially on clean database
+- [ ] **2A.2** — Maintenance scheduling
+  - Test month-end recurrence edge cases
+  - Test leap day recurrence edge cases
+  - Verify intervalDays calculation for all frequency modes
+- [ ] **2A.3** — Inventory deduction and transaction integrity
+  - Verify stock deduction amounts match supplyQuantity exactly
+  - Implement shopping list workflow (schema, API, UI)
+  - Implement purchase receipt workflow
+  - Test rollback on insufficient stock
+- [ ] **2A.4** — Dashboard and category filtering
+  - Complete Today page category filtering
+  - Implement stock reconciliation UI flow
+  - Verify inventoryHealth and maintenanceHealth calculations
+- [ ] **2A.5** — Dark theme and mobile usability
+  - Dark theme QA on Galaxy device
+  - Verify touch targets meet minimum 44px
+  - Verify safe area insets on notched devices
+- [ ] **2A.6** — End-to-end verification
+  - Complete maintenance workflow: task → complete → deduct → next occurrence
+  - Verify idempotent completion under race conditions
+  - Verify vacuuming task produces no stock movement
+  - Full mobile browser flow test
 
 ## Stage 3: Galaxy, Offline Use, and Reminders
 

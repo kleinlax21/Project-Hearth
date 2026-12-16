@@ -40,3 +40,16 @@ Use these roles sequentially within a single task. Label your work with the acti
 3. QA attempts to break the result.
 4. Reviewer inspects the diff.
 5. Update `PROJECT_STATE.md` with progress.
+
+## Context Management Policy
+
+- Work on one specifically assigned work package at a time.
+- Target completion within 100,000 context tokens.
+- If context usage is observable, checkpoint approaching 80,000 tokens and aim to hand off by 100,000.
+- If context usage is unavailable, use ticket boundaries and periodic progress checkpoints instead.
+- Avoid unnecessarily verbose terminal output.
+- Avoid repeatedly reading unchanged files.
+- Commit meaningful progress locally.
+- Update `PROJECT_STATE.md` before ending each assignment.
+- Preserve the existing two-attempt debugging escalation rule.
+- Do not automatically begin the next work package.
