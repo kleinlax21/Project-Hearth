@@ -14,7 +14,7 @@
     "build": "npm run build --workspaces --if-present",
     "build:api": "npm run build -w apps/api",
     "build:web": "npm run build -w apps/web",
-    "lint": "npm run lint --workspaces --if-present",
+    "lint": "eslint \"apps/**/src/**/*.ts\" \"packages/**/src/**/*.ts\"",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
     "test:api": "npm run test -w apps/api",
@@ -27,8 +27,12 @@
     "verify": "npm run lint && npm run typecheck && npm run test && npm run build"
   },
   "devDependencies": {
+    "@typescript-eslint/eslint-plugin": "^8.76.0",
+    "@typescript-eslint/parser": "^8.76.0",
     "@vitest/pretty-format": "^5.1.2",
     "concurrently": "^9.2.1",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0",
     "rollup": "^4.71.1"
   },
   "engines": {
@@ -36,7 +40,6 @@
   },
   "dependencies": {
     "drizzle-orm": "^0.45.4",
-    "fdir": "^6.5.0",
     "pg": "^8.23.1"
   }
 }

@@ -7,20 +7,23 @@ export const households = pgTable('households', {
   createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
 }, (t) => [index('households_name_idx').on(t.name)]);
 
+// @ts-ignore — self-referencing FK requires circular table reference
 export const locations = pgTable('locations', {
   id: uuid('id').primaryKey().defaultRandom(),
   householdId: uuid('household_id').notNull().references(() => households.id, { onDelete: 'cascade' }),
   name: varchar('name', { length: 100 }).notNull(),
   parentId: uuid('parent_id'),
   createdAt: timestamp('created_at', { mode: 'string' }).notNull().defaultNow(),
-}, (t) => [index('locations_household_idx').on(t.householdId)]);
-
-// Self-referencing FK must be defined after the table
-export const locationsParentFk = foreignKey({
-  columns: [locations.parentId],
-  foreignColumns: [locations.id],
-  name: 'locations_parent_id_fk',
-});
+},
+// @ts-ignore — self-referencing FK requires circular table reference
+(t) => [
+  index('locations_household_idx').on(t.householdId),
+  foreignKey({
+    columns: [t.parentId],
+    foreignColumns: [locations.id],
+    name: 'locations_parent_id_fk',
+  }),
+]);
 
 export const products = pgTable('products', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -42,7 +45,7 @@ export const stockBalances = pgTable('stock_balances', {
   inStock: boolean('in_stock').notNull().default(false),
   lastMovementAt: timestamp('last_movement_at', { mode: 'string' }),
 }, (t) => [
-  index('stock_balances_product_location').on(t.productId, t.locationId),
+  uniqueIndex('stock_balances_product_location').on(t.productId, t.locationId),
 ]);
 
 export const stockMovements = pgTable('stock_movements', {

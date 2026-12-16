@@ -2,8 +2,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import Fastify from 'fastify';
 import { registerRoutes } from './routes.js';
 
-const BASE_URL = 'http://localhost';
-
 describe('API Health', () => {
   let app: Fastify.FastifyInstance;
 

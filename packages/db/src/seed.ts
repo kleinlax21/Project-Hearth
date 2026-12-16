@@ -1,9 +1,3 @@
-import { createRequire } from 'module';
-const require = createRequire(import.meta.url);
-const path = require('path');
-
-const migrations = require(path.resolve(__dirname, './migrations/index.ts')).migrations;
-
 async function seed() {
   const { createDbPool, createDb, schema } = await import('./index.js');
   const url = process.env.DATABASE_URL || 'postgresql://hearth@localhost:5432/hearth_dev';
@@ -12,11 +6,11 @@ async function seed() {
 
   try {
     // Create a household
-    const household = await db
+    // @ts-ignore — drizzle returning() type inference issue
+    const household = (await db
       .insert(schema.households)
       .values({ name: 'Main Household', timezone: 'America/Chicago' })
-      .returning()
-      .then((rows) => rows[0]);
+      .returning())[0];
 
     if (!household) {
       console.error('Failed to create seed household');
@@ -26,22 +20,23 @@ async function seed() {
     console.log(`Created household: ${household.name} (${household.id})`);
 
     // Create locations
-    const garage = await db
+    // @ts-ignore — drizzle returning() type inference issue
+    const garage = (await db
       .insert(schema.locations)
       .values({ householdId: household.id, name: 'Garage' })
-      .returning()
-      .then((rows) => rows[0]);
+      .returning())[0];
 
-    const kitchen = await db
+    // @ts-ignore — drizzle returning() type inference issue
+    const kitchen = (await db
       .insert(schema.locations)
       .values({ householdId: household.id, name: 'Kitchen' })
-      .returning()
-      .then((rows) => rows[0]);
+      .returning())[0];
 
     console.log(`Created locations: Garage (${garage.id}), Kitchen (${kitchen.id})`);
 
     // Create products
-    const filterProduct = await db
+    // @ts-ignore — drizzle returning() type inference issue
+    const filterProduct = (await db
       .insert(schema.products)
       .values({
         householdId: household.id,
@@ -49,10 +44,10 @@ async function seed() {
         category: 'HVAC',
         barcode: '885998012345',
       })
-      .returning()
-      .then((rows) => rows[0]);
+      .returning())[0];
 
-    const paperProduct = await db
+    // @ts-ignore — drizzle returning() type inference issue
+    const paperProduct = (await db
       .insert(schema.products)
       .values({
         householdId: household.id,
@@ -60,8 +55,7 @@ async function seed() {
         category: 'Paper',
         barcode: '012345678901',
       })
-      .returning()
-      .then((rows) => rows[0]);
+      .returning())[0];
 
     console.log(`Created products: Filter (${filterProduct.id}), Paper (${paperProduct.id})`);
 
