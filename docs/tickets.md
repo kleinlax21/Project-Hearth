@@ -28,8 +28,16 @@ Prioritized backlog organized by stage.
   - Added 18 regression tests for validation cases
   - Updated drizzle.config.ts and seed.ts to use centralized validation
   - Fixed dbConfig.test.ts test inputs for new validation behavior
-- [ ] **2A.1B** — Migration journal integrity
-  - Verify migration journal timestamp ordering between 0000 and 0001
+- [ ] **2A.1B** — Migration journal integrity (recovery strategy: Option C)
+  - [x] **2A.1B-WP1** (2026-12-16) — Isolated additive candidate generation — **COMPLETE, CANDIDATE ONLY**
+    - Isolated workspace `tools/migration-recovery/` with its own config, intermediate schema, baseline-only journal
+    - Copied baseline 0000 SQL/snapshot verified byte-identical via SHA-256
+    - Candidate `0001_additive_stage2a.sql` + `0001_snapshot.json` generated with installed Drizzle Kit 0.31.11
+    - Second generation run: no schema changes, no new artifacts (idempotent)
+    - **No database execution performed** — this is a generation/static-inspection result only
+    - Pending independent review before WP2 (disposable-database execution, scenarios A–E)
+  - [ ] **2A.1B-WP2** (future assignment) — Execute candidate sequence on disposable database; scenarios A–E
+  - Verify migration journal timestamp ordering between 0000 and 0001 (active-journal timestamp fix remains uncommitted in working tree by assignment instruction)
   - Confirm migration can execute sequentially on clean database
 - [ ] **2A.1C** — Active household selection
   - Replace `getActiveHousehold()` first-record shortcut with explicit selection
