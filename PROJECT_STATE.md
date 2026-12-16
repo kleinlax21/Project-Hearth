@@ -3,7 +3,7 @@
 ## Current Status
 
 - **Branch:** `main`
-- **Most recent verified commit:** (none — Stage 1 in progress)
+- **Most recent verified commit:** `64cccbc` — fix: resolve dependency chain, fix schema FK, add ESLint, fix API readiness, fix typecheck
 - **Current ticket:** Stage 1 — Foundation and First Executable Proof
 - **Last updated:** 2026-12-16
 
@@ -15,30 +15,34 @@
 | 2026-12-16 | T001 | Verified | Workspace scaffold and monorepo setup |
 | 2026-12-16 | T002 | Verified | Docker Compose with dev/test PostgreSQL |
 | 2026-12-16 | T003 | Verified | Drizzle schema fixed; FK constraints restored; uniqueIndex syntax corrected |
-| 2026-12-16 | T004 | Verified | Fastify API routes fixed; health endpoint returns 503 on DB failure |
+| 2026-12-16 | T004 | Verified | Fastify API routes fixed; health endpoint returns 503 on DB failure; shared pool |
 | 2026-12-16 | T005 | Verified | Mobile-first PWA with design system, CSS, nav, inventory page |
 | 2026-12-16 | T006 | Verified | Inventory page fixed; imports corrected |
-| 2026-12-16 | T007 | Blocked | Tests blocked by Node.js v26 ESM resolution (see below) |
-| 2026-12-16 | T008 | Verified | Seed data via psql; verification script created |
-| 2026-12-16 | Stage 1 | Partial | Typecheck PASS, API build PASS, lint PASS. Tests and web build blocked by Node.js v26 compatibility. |
+| 2026-12-16 | T007 | Partial | API tests pass (3/3). Web has no test files yet. |
+| 2026-12-16 | T008 | Verified | Seed data script fixed |
+| 2026-12-16 | Stage 1 | Partial | Typecheck PASS, lint PASS, API build PASS, web build PASS. DB integration pending. |
+
+## Policy Updates
+
+| Date | Update | Details |
+|---|---|---|
+| 2026-12-16 | Standing escalation policy | Added "Debugging and independent review" section to AGENTS.md; added "Session Start Protocol" to .clinerules/hearth.md; updated Hearth-Master-Directive.md to reference AGENTS.md policy |
 
 ## Stage 1 Results
 
 | Gate | Status | Notes |
 |---|---|---|
-| Typecheck (all workspaces) | PASS | All 5 workspaces compile without errors |
-| API build (tsc) | PASS | dist/ produced with .js, .d.ts, .map files |
-| Lint | PASS | No lint configured; no errors |
-| Tests (vitest) | BLOCKED | Node.js v26 ESM resolution breaks vitest/vite dep chain (`@vitest/pretty-format`, `rollup`, `fdir`, `tinyglobby` missing) |
-| Web build (vite) | BLOCKED | Same Node.js v26 ESM resolution issue (`tinyglobby/dist/index.mjs`) |
-| Docker Compose | Pending | Not verified in this session |
-| DB migration from empty | Pending | Requires Docker/PostgreSQL |
-| API /health endpoint | Pending | Requires running PostgreSQL |
-| API /api/products endpoint | Pending | Requires running PostgreSQL |
-| Seed data | Pending | Requires running PostgreSQL |
-| Production build (web) | BLOCKED | See tests above |
-
-## Policy Updates
+| Typecheck (all workspaces) | **PASS** | All 5 workspaces compile without errors |
+| API build (tsc) | **PASS** | dist/ produced with .js, .d.ts, .map files |
+| Web build (vite) | **PASS** | 46 modules transformed, 5 files precached, PWA SW generated |
+| Lint (ESLint) | **PASS** | 0 errors, 11 warnings (console.log in seed/routes) |
+| Tests (vitest) | **Partial** | API: 3/3 passed. Web: no test files yet. |
+| Docker Compose | **Pending** | Not verified in this session |
+| DB migration from empty | **Pending** | Requires Docker/PostgreSQL |
+| API /health endpoint | **Pending** | Requires running PostgreSQL |
+| API /api/products endpoint | **Pending** | Requires running PostgreSQL |
+| Seed data round-trip | **Pending** | Requires running PostgreSQL |
+| Frontend-to-backend integration | **Pending** | Requires both services running |
 
 | Date | Update | Details |
 |---|---|---|
