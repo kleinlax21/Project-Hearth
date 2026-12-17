@@ -720,7 +720,7 @@ node --test tools/migration-recovery/tests/                      # 151/151 PASS 
 # Stage 2A.1B-WP3A — Isolated candidate custom migration 0002: task_occurrences household ownership backfill (prepared, statically verified)
 
 **Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `7dd8e63`
-**Status:** candidate prepared and statically verified only. **No live database was contacted and no Docker command was run in this work package.** WP3A is not independently approved; live verification (WP3B) requires separate authorization.
+**Status:** candidate prepared, statically verified, and corrected per Codex independent review finding WP3A-R1-01 (see the WP3A-R1 section below). **No live database was contacted and no Docker command was run.** WP3A-R1 awaits Codex independent re-review; live verification (WP3B) requires separate authorization.
 
 ## Purpose
 
@@ -741,7 +741,7 @@ files touched.
 | `wp3/migrations/meta/_journal.json` | Approved 0000/0001 entries preserved + candidate idx 2 entry |
 | `wp3/migrations/0002_backfill_task_occurrence_households.sql` | The candidate custom migration (hand-authored after `--custom` scaffolding) |
 | `wp3/migrations/meta/0002_snapshot.json` | Generated snapshot; `tables` deep-equal to 0001 (data-only migration → no structural diff) |
-| `tests/wp3-candidate.test.mjs` | 12 focused regression tests (no DB, no Docker) |
+| `tests/wp3-candidate.test.mjs` | 14 focused regression tests (no DB, no Docker) |
 
 ## Generation command (reproducible)
 
@@ -769,12 +769,13 @@ described below.
 - The regression suite therefore runs its second-generation check with a temp
   directory inside the repo root and a relative `--out ./migrations`.
 
-## Candidate 0002 SQL semantics (4 breakpoint-separated statements)
+## Candidate 0002 SQL semantics (5 breakpoint-separated statements, corrected in WP3A-R1-01)
 
-1. `LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE` — stabilises the dataset for the duration of the migration transaction; application writers block only for that duration; a deadlock-detector abort is fail-closed (whole transaction rolls back). Migrations should run in a maintenance window.
-2. Prerequisite DO block — aborts (`RAISE EXCEPTION`) on orphan occurrences, NULL/missing authoritative task households, or conflicting non-null occurrence ownership. Conflicts are never silently corrected.
-3. Backfill DO block — records the pre-update populated count via transaction-local `set_config(..., true)`, then updates ONLY rows whose `household_id` IS SQL NULL, deriving the value exclusively from the parent recurring task; records the `GET DIAGNOSTICS` row count.
-4. Postcondition DO block — fails closed if the bookkeeping settings are missing; aborts unless no NULL ownership remains, every occurrence agrees with its parent task, no orphan occurrences, no invalid authoritative relationships, and populated count == pre count + updated count.
+1. `LOCK TABLE "recurring_tasks" IN SHARE MODE` — stabilises the dataset for the duration of the migration transaction; application writers block only for that duration; a deadlock-detector abort is fail-closed (whole transaction rolls back). Migrations should run in a maintenance window.
+2. `LOCK TABLE "task_occurrences" IN SHARE ROW EXCLUSIVE MODE` — second, separate lock statement (WP3A-R1-01: PostgreSQL applies ONE lock mode to a whole comma-separated table list, so different modes require separate LOCK statements).
+3. Prerequisite DO block — aborts (`RAISE EXCEPTION`) on orphan occurrences, NULL/missing authoritative task households, or conflicting non-null occurrence ownership. Conflicts are never silently corrected.
+4. Backfill DO block — records the pre-update populated count via transaction-local `set_config(..., true)`, then updates ONLY rows whose `household_id` IS SQL NULL, deriving the value exclusively from the parent recurring task; records the `GET DIAGNOSTICS` row count.
+5. Postcondition DO block — fails closed if the bookkeeping settings are missing; aborts unless no NULL ownership remains, every occurrence agrees with its parent task, no orphan occurrences, no invalid authoritative relationships, and populated count == pre count + updated count.
 
 No BEGIN/COMMIT: the installed Drizzle migrator (`PgDialect.migrate`,
 drizzle-orm 0.45.4) executes all pending migration statements plus the
@@ -787,7 +788,8 @@ by the migrator's history-based skip (`created_at` ordering).
 
 | Artifact | Hash |
 |---|---|
-| `wp3/migrations/0002_backfill_task_occurrence_households.sql` | `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e` |
+| `wp3/migrations/0002_backfill_task_occurrence_households.sql` (corrected, WP3A-R1-01) | `10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495` |
+| Original WP3A candidate SQL — invalid mixed-mode LOCK syntax (historical record only) | `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e` |
 | Approved `0000_mean_spectrum.sql` (unchanged) | `7191e76b2807de15327368f340ea6cb309b4101a207088518f665f8248e55a37` |
 | Approved `0001_additive_stage2a.sql` (unchanged) | `49f21b66dd481bbfa826296655b15dd782dcfbc1da06905e28852507c7760a38` |
 
@@ -799,22 +801,46 @@ Journal: candidate entry idx 2, when 1797527721411, breakpoints true; entries 0/
 node --test tools/migration-recovery/tests/
 ```
 
-**163/163 PASS, exit 0** — 151 pre-existing tests preserved + 12 new
+**165/165 PASS, exit 0** — 151 pre-existing tests preserved + 14 new
 `wp3-candidate.test.mjs` tests: approved-hash integrity, WP2B live-evidence
 hash, byte-identical predecessor copies, journal ordering/integrity, the
 installed `readMigrationFiles` loading the candidate chain, snapshot chaining
-and data-only equality, candidate SQL structure (breakpoints, failure handling,
-no schema mutation/DDL/transactions/identifier literals), a second
+and data-only equality, candidate SQL structure (breakpoints, per-statement lock
+validation incl. the WP3A-R1-01 negative control, failure handling, no
+schema mutation/DDL/transactions/identifier literals), a second
 file-based generation run reporting no schema changes and creating no artifacts,
 and the approved WP2 migration directory remaining untouched.
 
 ## WP3B live verification plan (NOT executed; requires separate authorization)
 
 1. Authorize a fresh isolated target (new dedicated port/database/user, following the 5435 pattern) with fail-closed guard validation mirroring `upgrade-target-guard.mjs`.
-2. Prepare fixtures containing NULL `task_occurrences.household_id` rows plus each failure mode the prerequisite block must reject (orphan occurrence, NULL task household, missing household, conflicting non-null ownership) — each verified in an isolated run/transaction that rolls back.
+2. Prepare fixtures containing NULL `task_occurrences.household_id` rows plus each prerequisite failure mode. Under the actual Stage 1 schema some failure modes may already be prevented by the preserved constraints: orphan occurrences and missing household relationships by `task_occurrences_task_id_recurring_tasks_id_fk` / `recurring_tasks_household_id_households_id_fk`, and a NULL authoritative task household by `recurring_tasks.household_id NOT NULL`. Where an invalid state cannot exist under the actual schema, verify and document the enforcing constraint (catalog inspection); do NOT weaken, disable or drop constraints to manufacture invalid records. The conflicting non-null occurrence household scenario remains independently testable before WP4 (`task_occurrences.household_id` is nullable and unconstrained until WP4) and must still be covered — each failure mode verified in an isolated run/transaction that rolls back.
 3. Execute 0000 → 0001 → 0002 via the installed Drizzle migrator; verify backfill correctness, postcondition gates, history recording (3 entries), repeatability (second run is a no-op), and legacy preservation.
 4. Preserve run-scoped evidence; no teardown without separate approval.
 
 ## Status
 
-Candidate only. Not executed against any database. Not independently approved. WP3B live verification is a future, separately authorized assignment.
+Candidate only (corrected per WP3A-R1-01). Not executed against any database. WP3A-R1 awaits Codex independent re-review. WP3B live verification is a future, separately authorized assignment.
+
+---
+
+# Stage 2A.1B-WP3A-R1 — Correct PostgreSQL locking syntax in candidate 0002
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `d32148e`
+**Status:** SQL-only correction applied and statically verified. No live database contacted; no Docker commands; no dependency, journal, snapshot or predecessor changes. WP3A-R1 awaits Codex independent re-review.
+
+## Independent review finding (WP3A-R1-01)
+
+Codex independently reviewed `d32148e` and **partially accepted** WP3A (accepted: isolated workspace architecture, approved predecessor integrity, candidate journal ordering, snapshot predecessor relationship, data-only snapshot structural equality, authoritative household ownership derivation, NULL-only UPDATE semantics, existing ownership conflict protection, transaction architecture). One blocking defect:
+
+- **WP3A-R1-01** — candidate 0002 line 50 contained `LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;`. PostgreSQL allows a comma-separated table list with ONE lock mode applying to that whole list; different lock modes require separate LOCK statements (https://www.postgresql.org/docs/16/sql-lock.html). The regression test had asserted the invalid string, so passing tests did not establish SQL validity.
+
+## Correction
+
+- The invalid combined statement was split into two statements, preserving acquisition order: (1) `LOCK TABLE "recurring_tasks" IN SHARE MODE;` (2) `LOCK TABLE "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;`. The candidate now contains five breakpoint-separated executable statements: two locks, prerequisite DO block, backfill DO block, postcondition DO block. Lock strength, ownership derivation, prerequisite/UPDATE/bookkeeping/postcondition semantics unchanged; no BEGIN/COMMIT; lock acquisition order preserved.
+- Candidate 0002 SQL SHA-256: original (invalid syntax, historical) `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e` → corrected `10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495`. SQL-only change: candidate journal, snapshots, predecessor copies, approved WP2 migrations and active application files untouched. Approved 0000/0001 hashes and the WP2B live-evidence hash re-verified unchanged.
+- Regression tests: the assertion requiring the invalid combined syntax was removed; expectations updated to five statements with per-statement lock validation (exact single-table/single-mode form) including a negative control proving the old mixed-mode comma-separated syntax fails validation, plus installed-`readMigrationFiles` statement count/order checks. Static pattern validation is focused, not a general SQL parser; it does not prove the whole file is executable — that remains a WP3B live-verification requirement. Focused suite 14/14; complete suite **165/165 PASS, exit 0** (151 preserved + 14).
+
+## WP3B plan clarification (Stage 1 constraints)
+
+Under the actual Stage 1 schema some prerequisite failure modes may already be prevented: orphan occurrences and missing household relationships by `task_occurrences_task_id_recurring_tasks_id_fk` / `recurring_tasks_household_id_households_id_fk`, and a NULL authoritative task household by `recurring_tasks.household_id NOT NULL`. Where an invalid state cannot exist under the actual schema, WP3B must verify and document the enforcing constraint; it must NOT weaken, disable or drop constraints to manufacture invalid records. The conflicting non-null occurrence household scenario remains independently testable before WP4 (`task_occurrences.household_id` is nullable and unconstrained until WP4) and must still be covered.

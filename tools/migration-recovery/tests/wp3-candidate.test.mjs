@@ -21,10 +21,15 @@
  *      0001_snapshot.id; the 0002 snapshot is semantically identical to the
  *      0001 snapshot apart from id/prevId/_meta (data-only migration — no
  *      unintended structural schema difference).
- *   5. Candidate SQL static inspection: statement-breakpoint chunking,
- *      prerequisite/update/postcondition semantics, absence of schema
+ *   5. Candidate SQL static inspection: five statement-breakpoint-separated
+ *      executable statements (WP3A-R1-01: two separate LOCK statements -
+ *      PostgreSQL applies ONE lock mode per comma-separated table list -
+ *      followed by the prerequisite, backfill and postcondition DO blocks),
+ *      per-statement lock validation with a negative control rejecting the
+ *      invalid mixed-mode comma-separated LOCK syntax, absence of schema
  *      mutations, DELETE/TRUNCATE/DROP/DDL, BEGIN/COMMIT, UUID literals
- *      (no fixture or placeholder identifiers) and the pinned file hash.
+ *      (no fixture or placeholder identifiers), installed-reader statement
+ *      count/order and the pinned file hash.
  *   6. A second file-based generation run against a TEMPORARY copy of the
  *      candidate chain reports "No schema changes, nothing to migrate" and
  *      creates no new artifacts (no pending structural migration). The
@@ -64,12 +69,35 @@ const APPROVED_HASHES = {
 const APPROVED_WP2B_EVIDENCE_HASH =
   'edc2d65fff67c4019b4cc6e81e5ecb4e8d017ac3ac2deeb9e0811769bd8b485c';
 const CANDIDATE_0002_TAG = '0002_backfill_task_occurrence_households';
+// Corrected candidate hash (WP3A-R1-01: the invalid mixed-mode comma-
+// separated LOCK statement was split into two valid statements).
+// Historical record - original invalid-syntax candidate hash:
+// 530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e
 const CANDIDATE_0002_HASH =
-  '530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e';
+  '10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495';
 
 const sha256File = (p) =>
   crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
+
+// WP3A-R1-01: PostgreSQL 16 applies ONE lock mode to an entire
+// comma-separated table list, so different lock modes require separate
+// LOCK statements. Focused per-statement validation (exact form; NOT a
+// general SQL parser - it does not prove the whole file is executable).
+const LOCK_FORM = new RegExp('^LOCK TABLE "[a-z_]+" IN (?:SHARE MODE|SHARE ROW EXCLUSIVE MODE);$');
+const NL = String.fromCharCode(10);
+const stripCommentLines = (text) =>
+  text.split(NL).filter((line) => !line.trimStart().startsWith('--')).join(NL).trim();
+
+/**
+ * Asserts a chunk carries exactly one valid single-table, single-mode
+ * LOCK statement (after stripping explanatory comment lines).
+ */
+function assertLockStatement(chunkText, table, mode) {
+  const statement = stripCommentLines(chunkText);
+  assert.ok(LOCK_FORM.test(statement), 'not a valid single-table single-mode LOCK statement');
+  assert.equal(statement, 'LOCK TABLE "' + table + '" IN ' + mode + ';');
+}
 
 const wp3Journal = readJson(path.join(WP3_MIGRATIONS, 'meta', '_journal.json'));
 const approvedJournal = readJson(
@@ -176,6 +204,17 @@ test('installed readMigrationFiles loads the candidate chain in journal order', 
   }
   // The candidate file's own SHA-256 matches the pinned regression constant.
   assert.equal(sha256File(candidateSqlPath), CANDIDATE_0002_HASH);
+  // WP3A-R1-01: the installed reader exposes FIVE executable statements
+  // for the candidate, in order: two separate LOCK statements (one table,
+  // one mode each) then the prerequisite, backfill and postcondition DO
+  // blocks. Statements after the first carry leading whitespace (R3 note).
+  const candidateStatements = migrations[2].sql;
+  assert.equal(candidateStatements.length, 5, 'candidate must expose five statements');
+  assertLockStatement(candidateStatements[0], 'recurring_tasks', 'SHARE MODE');
+  assertLockStatement(candidateStatements[1], 'task_occurrences', 'SHARE ROW EXCLUSIVE MODE');
+  for (const i of [2, 3, 4]) {
+    assert.ok(candidateStatements[i].trimStart().startsWith('DO $$'), 'statement ' + i + ' must open a DO block');
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -220,33 +259,34 @@ const UUID_LITERAL = /[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4
 test('candidate 0002 SQL is nonempty, pinned-hash and chunks on breakpoints', () => {
   assert.ok(candidateSql.trim().length > 0);
   const chunks = candidateSql.split('--> statement-breakpoint');
-  assert.equal(chunks.length, 4, 'expected four breakpoint-separated statements');
-  assert.match(chunks[0], /LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;/);
+  assert.equal(chunks.length, 5, 'expected five breakpoint-separated statements');
+  assertLockStatement(chunks[0], 'recurring_tasks', 'SHARE MODE');
+  assertLockStatement(chunks[1], 'task_occurrences', 'SHARE ROW EXCLUSIVE MODE');
   // NOTE: readMigrationFiles/breakpoint splitting leaves leading whitespace on
   // every statement after the first — the same behaviour recorded in R3.
-  assert.match(chunks[1], /^\s*DO \$\$/);
   assert.match(chunks[2], /^\s*DO \$\$/);
   assert.match(chunks[3], /^\s*DO \$\$/);
+  assert.match(chunks[4], /^\s*DO \$\$/);
 });
 
 test('candidate SQL contains prerequisite, update and postcondition failure handling', () => {
   const chunks = candidateSql.split('--> statement-breakpoint');
   // Prerequisites: four distinct abort conditions.
-  assert.match(chunks[1], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) reference a missing recurring task'/);
-  assert.match(chunks[1], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) reference a recurring task with a NULL household_id'/);
-  assert.match(chunks[1], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) derive a household_id that does not exist in households'/);
-  assert.match(chunks[1], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) have a non-null household_id conflicting/);
-  assert.match(chunks[1], /IS DISTINCT FROM/);
+  assert.match(chunks[2], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) reference a missing recurring task'/);
+  assert.match(chunks[2], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) reference a recurring task with a NULL household_id'/);
+  assert.match(chunks[2], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) derive a household_id that does not exist in households'/);
+  assert.match(chunks[2], /RAISE EXCEPTION 'WP3A 0002 prerequisite failure: % task occurrence\(s\) have a non-null household_id conflicting/);
+  assert.match(chunks[2], /IS DISTINCT FROM/);
   // Backfill: only NULL ownership is updated, derived exclusively from the parent.
-  assert.match(chunks[2], /UPDATE "task_occurrences" o\s+SET "household_id" = t\."household_id"\s+FROM "recurring_tasks" t\s+WHERE o\."household_id" IS NULL\s+AND o\."task_id" = t\."id"\s+AND t\."household_id" IS NOT NULL;/);
-  assert.match(chunks[2], /GET DIAGNOSTICS v_updated = ROW_COUNT;/);
-  assert.match(chunks[2], /set_config\('hearth\.wp3a_0002\.pre_populated'/);
+  assert.match(chunks[3], /UPDATE "task_occurrences" o\s+SET "household_id" = t\."household_id"\s+FROM "recurring_tasks" t\s+WHERE o\."household_id" IS NULL\s+AND o\."task_id" = t\."id"\s+AND t\."household_id" IS NOT NULL;/);
+  assert.match(chunks[3], /GET DIAGNOSTICS v_updated = ROW_COUNT;/);
+  assert.match(chunks[3], /set_config\('hearth\.wp3a_0002\.pre_populated'/);
   // Postconditions: explicit abort handling incl. the count identity.
-  assert.match(chunks[3], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) still have a NULL household_id'/);
-  assert.match(chunks[3], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) have a household_id that differs from their parent recurring task'/);
-  assert.match(chunks[3], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) reference a missing recurring task'/);
-  assert.match(chunks[3], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % recurring task\(s\) have a NULL or non-existent household_id'/);
-  assert.match(chunks[3], /v_post_populated <> v_pre_populated \+ v_updated/);
+  assert.match(chunks[4], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) still have a NULL household_id'/);
+  assert.match(chunks[4], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) have a household_id that differs from their parent recurring task'/);
+  assert.match(chunks[4], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % task occurrence\(s\) reference a missing recurring task'/);
+  assert.match(chunks[4], /RAISE EXCEPTION 'WP3A 0002 postcondition failure: % recurring task\(s\) have a NULL or non-existent household_id'/);
+  assert.match(chunks[4], /v_post_populated <> v_pre_populated \+ v_updated/);
 });
 
 test('candidate SQL contains no schema mutation, DDL, transactions or identifier literals', () => {
@@ -323,4 +363,48 @@ test('approved WP2 migration directory is untouched by candidate operations', ()
     readJson(path.join(APPROVED_DIR, 'meta', '_journal.json')),
     approvedJournal
   );
+});
+
+// ---------------------------------------------------------------------------
+// 7. WP3A-R1-01 lock statement validation (added after independent review)
+// ---------------------------------------------------------------------------
+
+test('lock statements are individually valid single-table single-mode statements', () => {
+  const chunks = candidateSql.split('--> statement-breakpoint');
+  assert.equal(chunks.length, 5);
+  // Chunk 0 carries the header explanatory comments before the first
+  // executable statement; assertLockStatement strips comment-only lines
+  // and requires the exact single-statement form.
+  assertLockStatement(chunks[0], 'recurring_tasks', 'SHARE MODE');
+  assertLockStatement(chunks[1], 'task_occurrences', 'SHARE ROW EXCLUSIVE MODE');
+  // Acquisition order preserved; both locks precede the three DO blocks.
+  assert.ok(chunks[0].includes('"recurring_tasks"'));
+  assert.ok(chunks[1].includes('"task_occurrences"'));
+  for (const i of [2, 3, 4]) {
+    assert.ok(chunks[i].trimStart().startsWith('DO $$'), 'chunk ' + i + ' must open a DO block');
+  }
+});
+
+test('negative: mixed-mode comma-separated LOCK syntax fails corrected validation', () => {
+  // WP3A-R1-01 independent-review baseline (invalid PostgreSQL 16
+  // syntax, retained as a negative control): one statement, two tables,
+  // two different lock modes. PostgreSQL allows a comma-separated table
+  // list with ONE lock mode for the whole list; different modes require
+  // separate LOCK statements.
+  const invalidCombined =
+    'LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;';
+  // The corrected validation (LOCK_FORM: exactly one table, one mode,
+  // terminated) rejects the invalid combined form...
+  assert.ok(!LOCK_FORM.test(invalidCombined));
+  assert.throws(() => assertLockStatement(invalidCombined, 'recurring_tasks', 'SHARE MODE'));
+  // ...and the corrected candidate no longer contains it.
+  assert.ok(!candidateSql.includes(invalidCombined));
+  // Each corrected lock statement is individually terminated with exactly
+  // one semicolon.
+  const chunks = candidateSql.split('--> statement-breakpoint');
+  for (const idx of [0, 1]) {
+    const executable = idx === 0 ? stripCommentLines(chunks[idx]) : chunks[idx].trim();
+    assert.ok(executable.endsWith(';'));
+    assert.equal(executable.split(';').length, 2, 'exactly one statement terminator');
+  }
 });

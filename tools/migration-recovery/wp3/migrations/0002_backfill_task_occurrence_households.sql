@@ -17,9 +17,11 @@
 -- aborts that transaction, rolling back every statement of this migration; the
 -- history row is only inserted after all statements succeed.
 --
--- Concurrency: statement 1 takes two table-level locks so the prerequisite
--- checks, the backfill UPDATE and the postcondition checks observe a stable
--- dataset within the single migration transaction:
+-- Concurrency: statements 1-2 take the two table-level locks. PostgreSQL
+-- applies ONE lock mode to an entire comma-separated table list, so the two
+-- different modes require two separate LOCK statements (WP3A-R1-01). They
+-- ensure the prerequisite checks, the backfill UPDATE and the postcondition
+-- checks observe a stable dataset within the single migration transaction:
 --   * recurring_tasks IN SHARE MODE — blocks concurrent INSERT/UPDATE/DELETE
 --     (ROW EXCLUSIVE conflicts with SHARE) while still allowing reads.
 --   * task_occurrences IN SHARE ROW EXCLUSIVE MODE — blocks concurrent writes
@@ -31,13 +33,13 @@
 -- should be run during a maintenance window.
 --
 -- Semantics:
---   A. Prerequisites (statement 2): abort on orphan occurrences, NULL or
+--   A. Prerequisites (statement 3): abort on orphan occurrences, NULL or
 --      missing authoritative task households, or conflicting non-null
 --      occurrence ownership. Conflicts are never silently corrected.
---   B. Backfill (statement 3): updates ONLY rows whose household_id IS SQL
+--   B. Backfill (statement 4): updates ONLY rows whose household_id IS SQL
 --      NULL, deriving the value exclusively from the parent recurring task.
 --      Matching existing non-null ownership is never rewritten.
---   C. Postconditions (statement 4): abort unless no NULL ownership remains,
+--   C. Postconditions (statement 5): abort unless no NULL ownership remains,
 --      every occurrence agrees with its parent task, no orphan or invalid
 --      authoritative relationship exists, and populated ownership was not
 --      reduced (post count == pre count + updated count).
@@ -47,7 +49,10 @@
 --      ordering) normally prevents re-execution; the SQL itself is also
 --      non-destructive if it were re-run against an already-backfilled dataset.
 
-LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;
+LOCK TABLE "recurring_tasks" IN SHARE MODE;
+--> statement-breakpoint
+
+LOCK TABLE "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;
 --> statement-breakpoint
 
 DO $$

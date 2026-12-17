@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `251ccc2` — fix(stage2a): prevent false PASS evidence and preserve structured verification results (WP2B-1-R2B-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP3A — isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill) prepared and statically verified (163/163 regression tests); pending independent review. WP2B-2 live upgrade verification approved by Codex independent review (approval communicated by Robert, 2026-12-17).
+- **Current ticket:** Stage 2A.1B-WP3A-R1 — correct PostgreSQL locking syntax in candidate 0002 (finding WP3A-R1-01): invalid mixed-mode comma-separated LOCK split into two valid statements; five-statement candidate; 165/165 regression tests; SQL-only correction; awaits Codex independent re-review. WP3A was partially accepted by Codex independent review of `d32148e`; WP2B-2 live upgrade verification approved by Codex independent review (approval communicated by Robert, 2026-12-17).
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -25,6 +25,7 @@
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R2B / R2B-R1 | **Complete — R2B-R1 APPROVED by Codex independent review of `251ccc2`** | Credential protection, run-scoped evidence, evidence finalization and serialization integrity; 151 mocked regression tests — all pass; Codex confirmed the controlled live workflow and approved progression to WP2B-2 |
 | 2026-12-17 | Stage 2A.1B-WP2B-2 | **Complete — live verification PASS, pending independent review** | LIVE isolated upgrade verification executed ONCE against the authorized `hearth-migration-upgrade-test` target (127.0.0.1:5435): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0; evidence saved `evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (PASS); post-run regression 151/151 with evidence hashes unchanged; container and database preserved for review |
 | 2026-12-17 | Stage 2A.1B-WP3A | **Complete — candidate prepared, statically verified, pending independent review** | Isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill only) generated via `generate --custom` in `tools/migration-recovery/wp3/`; 4 breakpoint-separated statements (table locks; prerequisite gates; NULL-only backfill; postcondition gates); no BEGIN/COMMIT (single Drizzle migrator transaction); 163/163 regression tests; no live database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP3A-R1 | **Complete — locking syntax corrected, awaiting independent re-review** | Codex independently reviewed `d32148e`: WP3A partially accepted; one blocking defect WP3A-R1-01 (invalid mixed-mode comma-separated `LOCK TABLE` — PostgreSQL applies ONE lock mode per comma-separated table list). Corrected candidate SQL to five breakpoint-separated statements (two separate locks preserving acquisition order; prerequisite; backfill; postcondition); SQL-only change — journal/snapshots/predecessors/active app files untouched; candidate hash `530575fb…32a8e` → `10df8433…73495`; focused 14/14, complete suite 165/165 PASS exit 0; no live database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -127,7 +128,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — approved by Codex independent review (approval communicated by Robert, 2026-12-17).** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history. WP3A (isolated candidate custom migration 0002, data backfill only) is prepared and statically verified (163/163 tests); pending independent review; WP3B live verification requires separate authorization.
+- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — approved by Codex independent review (approval communicated by Robert, 2026-12-17).** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history. WP3A was partially accepted by Codex independent review of `d32148e`; the single blocking finding WP3A-R1-01 (invalid mixed-mode comma-separated LOCK syntax) is corrected in WP3A-R1 (five-statement candidate, 165/165 tests, SQL-only change) and awaits independent re-review; WP3B live verification requires separate authorization.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -786,3 +787,33 @@ Four breakpoint-separated statements: (1) `LOCK TABLE "recurring_tasks" IN SHARE
 
 - WP2B-2 approved by Codex independent review (approval communicated by Robert).
 - WP3A candidate is prepared and statically verified only; NOT independently approved. No live execution. WP3B (live verification of the full chain incl. 0002 against an isolated target) requires separate authorization; it was NOT started.
+
+> **Update (WP3A-R1):** Codex independently reviewed `d32148e` and partially accepted WP3A (workspace architecture, predecessor integrity, journal ordering, snapshot relationship, data-only equality, ownership derivation, NULL-only UPDATE, conflict protection, transaction architecture all accepted). One blocking defect WP3A-R1-01 (invalid mixed-mode comma-separated `LOCK TABLE` syntax) was corrected in WP3A-R1 — see the WP3A-R1 section below. The historical candidate hash `530575fb…32a8e` above records the original invalid-syntax candidate; the corrected hash is `10df8433…73495`.
+
+---
+
+## Stage 2A.1B-WP3A-R1 — Correct PostgreSQL locking syntax in candidate 0002
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `d32148e`
+**Scope:** SQL-only correction of the isolated candidate 0002 locking statement. **No live database contacted; no Docker commands; no migration executed; no dependency, journal, snapshot or predecessor changes; no active application files touched.**
+
+### Independent review finding (WP3A-R1-01)
+
+Codex independently reviewed `d32148e`: WP3A partially accepted. One blocking defect — candidate 0002 line 50 `LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;` is invalid PostgreSQL 16 syntax: PostgreSQL allows a comma-separated table list with ONE lock mode applying to that whole list; different lock modes require separate LOCK statements (https://www.postgresql.org/docs/16/sql-lock.html). The regression test had asserted the invalid string, so passing tests did not establish SQL validity. New independently identified defect; first repair attempt under the two-attempt policy.
+
+### Correction
+
+- Invalid combined statement split into two statements, preserving acquisition order: (1) `LOCK TABLE "recurring_tasks" IN SHARE MODE;` (2) `LOCK TABLE "task_occurrences" IN SHARE ROW EXCLUSIVE MODE;` → five breakpoint-separated executable statements (two locks; prerequisite DO; backfill DO; postcondition DO). Lock strength, ownership derivation, prerequisite/UPDATE/bookkeeping/postcondition semantics unchanged; no BEGIN/COMMIT; explanatory comments updated.
+- Candidate 0002 SQL SHA-256: original (invalid syntax, historical) `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e` → corrected `10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495`. Candidate journal, snapshots, predecessor copies, approved WP2 migrations and active application files untouched. Approved 0000/0001 hashes and the WP2B live-evidence hash (`edc2d65f…db485c`, status PASS) re-verified unchanged.
+
+### Regression results
+
+`node --test tools/migration-recovery/tests/wp3-candidate.test.mjs` — 14/14 PASS (12 preserved + 2 new: per-statement lock validation; negative control proving the old mixed-mode comma-separated syntax fails the corrected validation). Complete suite `node --test tools/migration-recovery/tests/` — **165/165 PASS, exit 0** (151 preserved + 14). Installed `readMigrationFiles` verified to expose five candidate statements in order (lock, lock, prerequisite DO, backfill DO, postcondition DO). Static pattern validation is focused, not a general SQL parser; it does not prove the whole file is executable — that remains a WP3B live-verification requirement.
+
+### WP3B plan clarification (Stage 1 constraints)
+
+Under the actual Stage 1 schema some prerequisite failure modes may already be prevented: orphan occurrences and missing household relationships by `task_occurrences_task_id_recurring_tasks_id_fk` / `recurring_tasks_household_id_households_id_fk`, and a NULL authoritative task household by `recurring_tasks.household_id NOT NULL`. Where an invalid state cannot exist under the actual schema, WP3B must verify and document the enforcing constraint; it must NOT weaken, disable or drop constraints to manufacture invalid records. The conflicting non-null occurrence household scenario remains independently testable before WP4 (`task_occurrences.household_id` is nullable and unconstrained until WP4) and must still be covered.
+
+### Status
+
+- WP3A-R1 correction complete and statically verified; NOT independently approved; awaits Codex independent re-review. No live execution. WP3B not started; requires separate authorization.
