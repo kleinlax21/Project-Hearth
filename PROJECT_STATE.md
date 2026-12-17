@@ -3,10 +3,10 @@
 ## Current Status
 
 - **Branch:** `stage-2a-maintenance-inventory`
-- **Most recent verified commit:** `9c187b9` — fix(stage2a): validate upgrade fixtures and enforce complete fail-closed verification (WP2B-1-R1) — **APPROVED by Codex independent review**
+- **Most recent verified commit:** `251ccc2` — fix(stage2a): prevent false PASS evidence and preserve structured verification results (WP2B-1-R2B-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2B-1-R2A — three additional independent-review findings (R2A-01…R2A-03) corrected in the mock-only upgrade verification tooling; 113 mocked regression tests pass. Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; WP2A-R3 pending review.
+- **Current ticket:** Stage 2A.1B-WP2B-2 — LIVE isolated PostgreSQL upgrade verification against the authorized 5435 target executed successfully (134/134 checks, PASS evidence saved); pending Codex independent review. WP2A migration results and the R2B/R2B-R1 corrections accepted by independent review; WP2B-1-R2B-R1 (`251ccc2`) approved progression to WP2B-2.
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -22,6 +22,8 @@
 | 2026-12-17 | Stage 2A.1B-WP2B-1 | **Complete, pending independent review** | Isolated existing-household upgrade verification workflow prepared (mock-only): upgrade-target-guard (5435), deterministic two-household fixtures, upgrade runner with mandatory preconditions + baseline/upgrade/repeatability phases, safe-report redaction applied to WP2A runner; 73 mocked regression tests — all pass; no database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R1 | **Complete — APPROVED by Codex independent review (commit `9c187b9`)** | Five independently identified defects (R1-01…R1-05) corrected in the mock-only upgrade tooling: canonical fixture UUIDs + integrity checks, `VerificationGateError` mandatory stop before the repeatability migration, complete 71-column repeatability capture, reversal-safe LEFT JOIN ownership derivation with fixture-only expectations, strict additive-default verification with coverage enforcement; 96 mocked regression tests — all pass; no database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R2A | **Complete, pending independent review** | Three additional independent-review findings corrected (mock-only): R2A-01 household fixture consistency checks + `insertFixtures`/integrity seam consistency; R2A-02 lossless PostgreSQL timestamp capture via server-side `to_char(col, 'YYYY-MM-DD HH24:MI:SS.US')` (application-record precision — NOT journal timestamps); R2A-03 candidate catalog metadata verification (71-column identity set, additive column metadata, legacy shape, premature-FK absence, index-to-table associations); 113 mocked regression tests — all pass; no database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP2B-1-R2B / R2B-R1 | **Complete — R2B-R1 APPROVED by Codex independent review of `251ccc2`** | Credential protection, run-scoped evidence, evidence finalization and serialization integrity; 151 mocked regression tests — all pass; Codex confirmed the controlled live workflow and approved progression to WP2B-2 |
+| 2026-12-17 | Stage 2A.1B-WP2B-2 | **Complete — live verification PASS, pending independent review** | LIVE isolated upgrade verification executed ONCE against the authorized `hearth-migration-upgrade-test` target (127.0.0.1:5435): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0; evidence saved `evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (PASS); post-run regression 151/151 with evidence hashes unchanged; container and database preserved for review |
 
 ## Policy Updates
 
@@ -124,7 +126,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP2A RESULTS ACCEPTED BY INDEPENDENT REVIEW; R3 CORRECTIONS PENDING REVIEW.** Isolated database verification executed against the authorized disposable target only (`hearth-migration-test`, 127.0.0.1:5434, `hearth_migration_test`): Scenario D (target protection, config-validation rejections) 14/14 PASS; Scenario A (fresh installation via installed Drizzle migrator) 24/24 PASS; Scenario C (repeatability, second run) 8/8 PASS. Independent review of `8dc5663` accepted the WP2A migration results and the R2 dedicated-client/explicit-false corrections, and identified two newly reproduced defects (R3-01 CLI exit status, R3-02 falsy rejection handling) corrected in this session. WP2B (upgrade with existing household data) and remaining scenarios remain pending authorized assignment. Earlier handoff below retains original attempt history.
+- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — PENDING INDEPENDENT REVIEW.** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -682,3 +684,63 @@ Codex independently reviewed `04ff958` and **partially accepted** WP2B-1-R2B: th
 ### Status
 
 WP2B-1-R2B-R1 **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.
+
+---
+
+## Stage 2A.1B-WP2B-2 — LIVE Isolated PostgreSQL Upgrade Verification
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `251ccc2`
+**Scope:** Controlled execution of the approved WP2B upgrade verification workflow against ONE new isolated target. Verification only: no application code, migration SQL, journals, snapshots, runner implementations, tests, Compose files, dependencies or lockfiles were modified. No push/merge/reset/clean performed.
+
+### Independent review context
+
+Codex independently reviewed `251ccc2` (WP2B-1-R2B-R1) and approved progression to WP2B-2: 151/151 regression tests, target protection 19/19, both approved migration hashes, all seventeen timestamp columns covered, healthy simulated upgrade (exit 0/PASS), repeatability-mutation (exit 1/FAIL), hash-only history mutation (exit 1/FAIL) and verification-gate failure (exit 1/FAIL, exactly two migration invocations) all confirmed.
+
+### Authorized target and isolation (verified before any mutation)
+
+- Compose project `hearth-migration-upgrade-test`, service `migration-upgrade-test`, container `hearth-migration-upgrade-test` (id `11a2cb3fbc276727bde5c77513dff1d4e6e3e491646006c6e9145917a54aa238`), image `postgres:16-alpine` (`sha256:32d89e53fae4fdd5b1dfc4d5b3bab30ddc63bc11828467ac89f80e4fcb9ae585`), PostgreSQL 16.16.
+- Published port exactly `127.0.0.1:5435 -> 5432/tcp`; no additional public bindings; filtered inspection only (never dumped `Config.Env`).
+- Fresh dedicated anonymous volume `fc6ad06e266e…` (created 2026-12-17T16:56:03Z) and dedicated network `hearth-migration-upgrade-test_default`. Protected targets (5432 dev, 5433 test, 5434 WP2A) were neither contacted via SQL, modified, stopped nor removed.
+- Pre-mutation preconditions: SHA-256 hashes of `0000_mean_spectrum.sql` and `0001_additive_stage2a.sql` matched the approved values (`7191e76b…e55a37`, `49f21b66…a38`); isolated journal contained exactly two strictly-increasing entries (1797448172558, 1797457735859); 151/151 pre-run mock tests; target protection 19/19 exit 0 with zero filesystem mutation; port 5435 free; no pre-existing project/container/volume/network conflicts.
+### Credential handling
+
+- Fresh cryptographically random 32-byte secret (64 hexadecimal characters) generated in-process via `RandomNumberGenerator`; both required environment variables set in the same controlled execution environment; credential never printed, committed, or written to any repository file; no machine/user-level environment changes.
+- Operational note (deviation, recorded): each terminal invocation is a separate process, so process-local environment variables did not persist between invocations. For subsequent steps the credential was re-derived in-process by a filtered extraction of the container's `POSTGRES_PASSWORD` (value never displayed). The disposable credential exists only inside the container environment.
+- Deferred technical debt (observation A): single-character passwords can redact ordinary matching characters in recorded string values, including migration hashes. This live run used a 64-hex-character password; the persisted migration hashes were independently verified against the approved source artifacts (evidence + psql). Redaction redesign is out of scope for WP2B-2.
+
+### Executed commands (credentials omitted)
+
+```powershell
+node --test tools/migration-recovery/tests/                       # 151/151 PASS (pre-run baseline)
+node tools/migration-recovery/run-upgrade-verification.mjs target-protection  # 19/19, exit 0
+docker compose -p hearth-migration-upgrade-test -f docker-compose.migration-upgrade-test.yml up -d --wait migration-upgrade-test
+node tools/migration-recovery/run-upgrade-verification.mjs preflight          # 5/5, exit 0
+node tools/migration-recovery/run-upgrade-verification.mjs all                # 134 passed, 0 failed, PASS, exit 0 (executed ONCE)
+node --test tools/migration-recovery/tests/                       # 151/151 PASS (post-run; evidence hashes unchanged)
+```
+
+### Observed live results
+
+- Identity: database `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, container-internal server port 5432, PostgreSQL 16.16; database empty before the run (populated targets are refused, never reset).
+- Fixture counts (39 total): households 2, locations 6, products 5, stock_movements 9, stock_balances 5, recurring_tasks 3, task_occurrences 5, shopping_lines 3, purchase_receipts 1.
+- Migration history: baseline phase exactly 1 entry (0000); upgraded 2 entries (0000, 0001) with correct ordering; repeatability history identical. Recorded hashes equal the approved SHA-256 values; independently re-verified via read-only in-container psql.
+- Legacy preservation: before/after identical across all nine tables (independently confirmed from the persisted evidence JSON in addition to the runner's checks).
+- Additive defaults on existing rows: `interval_days` 1, `start_mode` 'date', `start_date` NULL, `supply_quantity` 1, `threshold` 0, supply product/location NULL; all five `task_occurrences.household_id` remain SQL NULL (no backfill); ownership derivation resolves both synthetic households via the task join (reversal-safe, fixture-derived expectations).
+- Catalog: 9 tables / 71 columns / 16 foreign keys / 23 indexes; legacy `frequency` remains varchar(50); occurrence `household_id` nullable without default; no premature occurrence household FK; index-to-table associations verified.
+- Repeatability: `dataUnchanged` true, `schemaUnchanged` true, history identical before/after the third invocation.
+- Evidence integrity: zero `REDACTED` markers; the only 64-hex strings in the document are the two approved migration hashes; no credentials; complete JSON parses.
+- Independent psql cross-check (read-only, authorized target only): identity, history hashes/timestamps, counts, occurrence NULL `household_id` = 5, orphan occurrences = 0, per-product balance/movement reconciliation (4+1=5, 3=3, 2=2, 0=0). `inet_server_port()` correctly returns NULL over a Unix socket connection; the TCP 5435→5432 mapping was verified via filtered docker inspect and the runner's TCP-based identity checks. No failure cases were deliberately induced against the live database.
+
+### Documentation and repository scope
+
+- README Compose port command service-name correction (`postgres` → `migration-upgrade-test`) — observation B.
+- Narrow `.gitignore` rule added: `/tools/migration-recovery/evidence-wp2b/` (existing content preserved).
+- Documentation updated: `PROJECT_STATE.md`, `docs/tickets.md`, `tools/migration-recovery/README.md`.
+- Generated live evidence remains untracked (ignored); preserved `evidence/` files untouched (byte-identical before/after post-run tests).
+- Pre-existing outstanding working-tree paths (AGENTS.md, packages/db/migrations/meta/_journal.json, docker-compose.migration-test.yml, tools/migration-recovery/evidence/) preserved and not staged.
+
+### Status
+
+- Evidence preserved: `tools/migration-recovery/evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (status PASS).
+- Container `hearth-migration-upgrade-test` left running with its database and anonymous volume preserved for Codex independent review. No teardown, deletion, reset or `docker compose down` performed; destructive removal requires separate explicit product-owner approval.
+- WP2B-2 is **not** independently approved; this record documents self-verification only. WP3 not begun.
