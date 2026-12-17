@@ -388,7 +388,83 @@ counts/ordering for five failure classes), complete repeatability (71-column
 capture, seven parameterised third-invocation mutations, threshold 0→9
 reproduction), and additive-default negative cases.
 
-**Remaining R2 items (not addressed here):** credential protection hardening,
-evidence file detail, journal timestamp precision, catalog metadata coverage.
-The live upgrade run remains **WP2B-2**, pending separate authorization;
-mock-only verification cannot substitute for real PostgreSQL 16 execution.
+**Remaining R2 items after R1:** credential protection hardening and evidence
+file detail (assigned to R2B); application-record timestamp precision
+(corrected by R2A-02 below — the earlier "journal timestamp precision" phrasing
+was inaccurate; the issue concerns PostgreSQL application-record timestamps
+during verification, not the Drizzle journal) and catalog metadata coverage
+(corrected by R2A-03 below). The live upgrade run remains **WP2B-2**, pending
+separate authorization; mock-only verification cannot substitute for real
+PostgreSQL 16 execution.
+
+## Stage 2A.1B-WP2B-1-R2A — Household fixture consistency, timestamp precision and catalog metadata verification
+
+Independent review APPROVED WP2B-1-R1 (`9c187b9`) and assigned three additional
+findings, corrected here (mock-only; no live database, no Docker commands):
+
+- **R2A-01 — household fixture consistency.** `checkFixtureIntegrity()`
+  accepted a stock movement whose `household_id` belonged to Household B while
+  its product/location belonged to Household A, and accepted a Household A
+  shopping line referencing a Household B product (baseline reproduction: the
+  cross-household shopping product produced ZERO failed checks). Added checks:
+  movement product/location belong to the movement household (NULL locations
+  remain permitted where 0000 allows); balance product and location belong to
+  the same household; populated shopping-line `product_id` belongs to the
+  line's household. Existing location-parent, receipt and occurrence-ownership
+  checks are preserved; malformed references produce failed checks, never
+  exceptions. **Seam fix:** `insertFixtures` read the module-level `FIXTURES`
+  while integrity validated `seams.fixtures`; insertion now reads the same
+  seam dataset, so an injected override can never diverge between validation
+  and insertion. Production dataset unchanged at 39 records.
+- **R2A-02 — lossless PostgreSQL timestamp comparison.** The installed pg
+  driver's OID 1114 parser converts timestamp WITHOUT time zone values to
+  JavaScript `Date` (millisecond precision): baseline reproduction confirmed
+  `2026-01-01 12:00:00.123001` and `.123999` collapse to one identical Date.
+  Capture queries (`captureOriginalRows`, `captureAllRows`) now format every
+  timestamp column server-side via `to_char(col, 'YYYY-MM-DD HH24:MI:SS.US')`
+  (new `TIMESTAMP_COLUMNS` map; `captureColumnExpressions`). Exactly six
+  fractional decimals, no timezone conversion, SQL NULL preserved, missing
+  fields still distinguished from NULL, identical representation on both sides
+  of every comparison, no global type-parser change, no schema/runtime change,
+  no new dependency. Regression tests prove `.123001` vs `.123999` remain
+  distinct through the production capture path and that microsecond-only
+  changes during legacy preservation and repeatability are detected (gate stop
+  / exit 1). The mock emulates the production `to_char` behaviour; live
+  PostgreSQL confirmation is a WP2B-2 item.
+- **R2A-03 — candidate catalog metadata.** New
+  `checkCandidateCatalogMetadata()` enforces the exact 71-column (table,
+  column) identity set (missing AND unexpected columns detected even when the
+  total count is unchanged); the eight additive 0001 column definitions
+  (type/length/default/nullability — confirmed against the preserved 0001 SQL
+  and the WP2A Scenario A evidence, inspected read-only); preserved legacy
+  shape (`frequency` varchar(50) NOT NULL, legacy `due_date`/`next_due_date`/
+  `supply_requirement_id`); absence of a premature `task_occurrences ->
+  households` foreign key (0002/0003 not implemented); and index-to-table
+  associations (an index name on the wrong table fails). Failed catalog checks
+  feed the R1-02 gate and stop execution before the repeatability migration
+  (regression-tested: migrator invocation count 2).
+
+**Regression command and result (mock-only):**
+
+```powershell
+node --test tools/migration-recovery/tests/
+```
+
+**113/113 PASS, exit 0** — the 96 previously recorded tests are preserved,
+plus 17 new R2A tests: household consistency (cross-household movement
+product/location, cross-household shopping product, cross-household balance,
+cross-household location parent, cross-household receipt, permitted NULLs
+accepted, first-invocation block, insertion/validation seam consistency),
+timestamp precision (to_char capture shape, microsecond-distinct values remain
+distinct through the production path, zero-fraction/identical-microsecond/NULL/
+missing cases, microsecond-only change detection during legacy preservation
+and repeatability), and catalog metadata (happy shape, wrong type/length/
+default/nullability, missing+unexpected column with unchanged count, premature
+occurrence `household_id` default/NOT NULL, shortened legacy frequency, wrong/
+missing index association, missing FK, gate stop before repeatability).
+
+**Limitations:** mock-only — real PostgreSQL 16 execution (including actual
+`to_char` behaviour), the container-internal identity check, the docker-inspect
+port mapping and real evidence generation remain for WP2B-2. R2A is not
+independently approved. R2B (credential protection hardening, evidence file
+detail) remains an explicitly assigned future work package.

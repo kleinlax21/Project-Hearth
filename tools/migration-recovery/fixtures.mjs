@@ -72,6 +72,24 @@ export const BASELINE_COLUMNS = Object.freeze({
   task_occurrences: ['id', 'task_id', 'due_date', 'completed_at', 'completed_by', 'operation_id'],
 });
 
+// R2A-02: timestamp WITHOUT time zone columns per the preserved
+// 0000_mean_spectrum.sql (every baseline timestamp column is declared
+// `timestamp`, i.e. timestamp without time zone). Capture queries format
+// these columns with to_char(col, 'YYYY-MM-DD HH24:MI:SS.US') so the full
+// PostgreSQL microsecond precision survives into the comparison strings;
+// JavaScript Date (millisecond precision) is never used for these values.
+export const TIMESTAMP_COLUMNS = Object.freeze({
+  households: ['created_at'],
+  locations: ['created_at'],
+  products: ['created_at'],
+  purchase_receipts: ['recorded_at'],
+  recurring_tasks: ['due_date', 'next_due_date', 'created_at'],
+  shopping_lines: ['purchased_at', 'received_at', 'created_at'],
+  stock_balances: ['last_movement_at'],
+  stock_movements: ['occurred_at', 'recorded_at', 'created_at'],
+  task_occurrences: ['due_date', 'completed_at'],
+});
+
 // Foreign-key-safe insertion order.
 export const FIXTURE_INSERT_ORDER = Object.freeze([
   'households', 'locations', 'products', 'stock_movements', 'stock_balances',
@@ -399,6 +417,61 @@ export function checkFixtureIntegrity(fixtures = FIXTURES) {
     ...rowsOf('stock_movements').filter((r) => r.location_id !== null && r.location_id !== undefined && !locations.has(r.location_id)),
   ];
   add('fixtures: balance/movement location references resolve', badLocationRefs.length === 0);
+
+  // 6b. R2A-01 household consistency: a stock movement's referenced product
+  //     must belong to the movement's household, and a POPULATED location must
+  //     belong to the movement's household (NULL locations remain permitted
+  //     where the preserved 0000 schema allows them: stock_movements.location_id
+  //     is nullable). Unresolvable references also fail here, so malformed
+  //     fixtures produce failed checks rather than exceptions.
+  const badMovementProductHousehold = rowsOf('stock_movements').filter((m) => {
+    const product = products.get(m.product_id);
+    return !product || product.household_id !== m.household_id;
+  });
+  add('fixtures: stock movement products belong to the movement household',
+    badMovementProductHousehold.length === 0,
+    badMovementProductHousehold.length
+      ? `offending movement ids: ${badMovementProductHousehold.map((m) => String(m.id)).join(', ')}`
+      : '');
+  const badMovementLocationHousehold = rowsOf('stock_movements').filter((m) => {
+    if (m.location_id === null || m.location_id === undefined) return false;
+    const location = locations.get(m.location_id);
+    return !location || location.household_id !== m.household_id;
+  });
+  add('fixtures: stock movement locations belong to the movement household (NULL permitted)',
+    badMovementLocationHousehold.length === 0,
+    badMovementLocationHousehold.length
+      ? `offending movement ids: ${badMovementLocationHousehold.map((m) => String(m.id)).join(', ')}`
+      : '');
+
+  // 6c. R2A-01: a stock balance's referenced product and location must belong
+  //     to the SAME household (stock_balances has no household_id column in
+  //     the baseline schema; its household is derived from product+location).
+  const badBalanceHousehold = rowsOf('stock_balances').filter((b) => {
+    const product = products.get(b.product_id);
+    const location = locations.get(b.location_id);
+    if (!product || !location) return true; // unresolved references fail here too
+    return product.household_id !== location.household_id;
+  });
+  add('fixtures: stock balance product and location belong to the same household',
+    badBalanceHousehold.length === 0,
+    badBalanceHousehold.length
+      ? `offending balance ids: ${badBalanceHousehold.map((b) => String(b.id)).join(', ')}`
+      : '');
+
+  // 6d. R2A-01: a POPULATED shopping_lines.product_id must resolve to a
+  //     product belonging to the shopping line's household. NULL product_id
+  //     remains permitted (nullable legacy value in 0000).
+  const badShoppingProductHousehold = rowsOf('shopping_lines').filter((l) => {
+    if (l.product_id === null || l.product_id === undefined) return false;
+    const product = products.get(l.product_id);
+    return !product || product.household_id !== l.household_id;
+  });
+  add('fixtures: shopping line products belong to the shopping line household (NULL permitted)',
+    badShoppingProductHousehold.length === 0,
+    badShoppingProductHousehold.length
+      ? `offending line ids: ${badShoppingProductHousehold.map((l) => String(l.id)).join(', ')}`
+      : '');
 
   // 7. Stock movement totals reconcile with fixture balances per
   //    (product, location); in_stock matches quantity > 0.

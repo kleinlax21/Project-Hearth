@@ -46,6 +46,24 @@
  *     missing properties are failures, and row-identity/coverage checks
  *     prevent empty or incomplete result sets from passing vacuously.
  *
+ * R2A corrections (independent review of 9a1d2ee — WP2B-1-R2A):
+ *   - R2A-01: checkFixtureIntegrity validates household consistency across
+ *     fixture relationships (movement product/location vs movement household,
+ *     balance product vs location household, shopping-line product vs line
+ *     household); insertFixtures now reads the SAME dataset as integrity
+ *     validation (seams.fixtures), removing the override inconsistency.
+ *   - R2A-02: capture queries format every timestamp WITHOUT time zone column
+ *     server-side with to_char(col, 'YYYY-MM-DD HH24:MI:SS.US'), so PostgreSQL
+ *     microsecond precision survives into the comparison strings. JavaScript
+ *     Date is never used for these values (the installed pg OID 1114 parser
+ *     truncates microseconds: .123001 and .123999 collapse to one Date).
+ *   - R2A-03: checkCandidateCatalogMetadata verifies the exact 71-column
+ *     identity set, the eight additive column metadata definitions (type /
+ *     length / default / nullability), preserved legacy shape, absence of a
+ *     premature task_occurrences->households FK, and index-to-table
+ *     associations. Failed catalog checks stop execution before the
+ *     repeatability migration (R1-02 gate).
+ *
  * The target URL is supplied exclusively via HEARTH_MIGRATION_UPGRADE_TEST_URL.
  * Credentials are never printed (safe-report.mjs redaction).
  *
@@ -82,6 +100,7 @@ import {
   FIXTURE_INSERT_ORDER,
   FIXTURE_ROW_COUNTS,
   BASELINE_COLUMNS,
+  TIMESTAMP_COLUMNS,
   checkFixtureIntegrity,
   EXPECTED_OCCURRENCE_OWNERSHIP,
   EXPECTED_TASK_IDS,
@@ -371,8 +390,14 @@ export async function baselineUpgradeAbsentChecks(client) {
  * parameterized queries with explicit baseline columns. On any error the
  * transaction is rolled back and the original error rethrown — a partially
  * populated target is never silently resumed.
+ *
+ * R2A correction: the dataset is read from the SAME seam used for fixture
+ * integrity validation (seams.fixtures), so an injected test fixture override
+ * can never diverge between validation and insertion. The production default
+ * of that seam is the approved deterministic FIXTURES dataset.
  */
 export async function insertFixtures(client) {
+  const dataset = seams.fixtures;
   await client.query('BEGIN');
   try {
     for (const table of FIXTURE_INSERT_ORDER) {
@@ -380,7 +405,7 @@ export async function insertFixtures(client) {
       const sql =
         `INSERT INTO ${table} (${cols.map((c) => `"${c}"`).join(', ')}) ` +
         `VALUES (${cols.map((_, i) => `$${i + 1}`).join(', ')})`;
-      for (const row of FIXTURES[table]) {
+      for (const row of dataset[table]) {
         await client.query(sql, cols.map((c) => row[c]));
       }
     }
@@ -412,6 +437,12 @@ export async function fixtureCountChecks(client) {
  * Canonical value normalization: SQL NULL stays null (never conflated with
  * empty strings or missing fields), timestamps become stable ISO strings,
  * other primitives are preserved for JSON comparison.
+ *
+ * R2A-02: application timestamp columns are never compared as JavaScript
+ * Date values (the node-postgres OID 1114 parser truncates microseconds).
+ * Capture queries format them server-side with
+ * to_char(col, 'YYYY-MM-DD HH24:MI:SS.US'), so they arrive here already as
+ * stable six-decimal strings and are preserved verbatim.
  */
 export function normalizeValue(value) {
   if (value === null) return null;
@@ -424,16 +455,39 @@ export function normalizeRow(row, columns) {
   return columns.map((c) => normalizeValue(row[c]));
 }
 
+// R2A-02: stable PostgreSQL timestamp formatting used by the capture queries.
+// 'YYYY-MM-DD HH24:MI:SS.US' renders exactly six fractional decimal places,
+// performs NO local-timezone conversion (timestamp without time zone is
+// formatted as stored), maps SQL NULL to SQL NULL, and is identical on both
+// sides of every comparison.
+export const TIMESTAMP_TO_CHAR_FORMAT = 'YYYY-MM-DD HH24:MI:SS.US';
+
+/**
+ * Build the SELECT column expression list for a capture query. Timestamp
+ * WITHOUT time zone columns are wrapped in an explicit to_char(...) so their
+ * full PostgreSQL precision (microseconds) survives into the comparison
+ * strings; all other columns are selected verbatim. Explicit column ordering
+ * is preserved.
+ */
+export function captureColumnExpressions(table, columns) {
+  const timestampCols = new Set(TIMESTAMP_COLUMNS[table] ?? []);
+  return columns.map((c) =>
+    timestampCols.has(c)
+      ? `to_char("${c}", '${TIMESTAMP_TO_CHAR_FORMAT}') AS "${c}"`
+      : `"${c}"`);
+}
+
 /**
  * Capture ALL original application rows with stable explicit ordering
  * (ORDER BY id) and explicit baseline column lists. Original columns only —
- * new columns added by 0001 are captured separately.
+ * new columns added by 0001 are captured separately. R2A-02: timestamp
+ * columns are formatted server-side via to_char (see captureColumnExpressions).
  */
 export async function captureOriginalRows(client) {
   const captured = {};
   for (const table of FIXTURE_INSERT_ORDER) {
     const cols = BASELINE_COLUMNS[table];
-    const sql = `SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM ${table} ORDER BY "id"`;
+    const sql = `SELECT ${captureColumnExpressions(table, cols).join(', ')} FROM ${table} ORDER BY "id"`;
     const res = await client.query(sql);
     captured[table] = res.rows.map((row) => normalizeRow(row, cols));
   }
@@ -446,12 +500,14 @@ export async function captureOriginalRows(client) {
  * deterministic ordering (ORDER BY id) and explicit consistent column
  * representations. Used for BOTH sides of the repeatability comparison so
  * missing, added or changed columns, records or values are all detected.
+ * R2A-02: timestamp columns use the same to_char(...) representation as
+ * captureOriginalRows, so both sides of every comparison agree exactly.
  */
 export async function captureAllRows(client) {
   const captured = {};
   for (const table of FIXTURE_INSERT_ORDER) {
     const cols = [...BASELINE_COLUMNS[table], ...(ADDITIVE_COLUMNS[table] ?? [])];
-    const sql = `SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM ${table} ORDER BY "id"`;
+    const sql = `SELECT ${captureColumnExpressions(table, cols).join(', ')} FROM ${table} ORDER BY "id"`;
     const res = await client.query(sql);
     captured[table] = res.rows.map((row) => normalizeRow(row, cols));
   }
@@ -759,6 +815,159 @@ export function checkCatalogCounts(snap) {
   return results;
 }
 
+/**
+ * R2A-03: expected PostgreSQL 16 information_schema metadata for the eight
+ * additive 0001 columns, confirmed against the preserved
+ * 0001_additive_stage2a.sql and the WP2A Scenario A evidence snapshot
+ * (read-only inspection; evidence was NOT regenerated). character_maximum_length
+ * is compared number-agnostically (node-postgres returns int4 as a string).
+ */
+export const EXPECTED_ADDITIVE_METADATA = Object.freeze({
+  'recurring_tasks.interval_days': Object.freeze({
+    data_type: 'integer', character_maximum_length: null, column_default: '1', is_nullable: 'NO',
+  }),
+  'recurring_tasks.start_mode': Object.freeze({
+    data_type: 'character varying', character_maximum_length: 20,
+    column_default: "'date'::character varying", is_nullable: 'NO',
+  }),
+  'recurring_tasks.start_date': Object.freeze({
+    data_type: 'timestamp without time zone', character_maximum_length: null,
+    column_default: null, is_nullable: 'YES',
+  }),
+  'recurring_tasks.supply_product_id': Object.freeze({
+    data_type: 'uuid', character_maximum_length: null, column_default: null, is_nullable: 'YES',
+  }),
+  'recurring_tasks.supply_location_id': Object.freeze({
+    data_type: 'uuid', character_maximum_length: null, column_default: null, is_nullable: 'YES',
+  }),
+  'recurring_tasks.supply_quantity': Object.freeze({
+    data_type: 'integer', character_maximum_length: null, column_default: '1', is_nullable: 'NO',
+  }),
+  'stock_balances.threshold': Object.freeze({
+    data_type: 'integer', character_maximum_length: null, column_default: '0', is_nullable: 'NO',
+  }),
+  'task_occurrences.household_id': Object.freeze({
+    data_type: 'uuid', character_maximum_length: null, column_default: null, is_nullable: 'YES',
+  }),
+});
+
+/**
+ * R2A-03: expected index-to-table association (pg_indexes.tablename) for the
+ * 14 explicit indexes. An index name present on the WRONG table fails.
+ */
+export const EXPECTED_INDEX_TABLES = Object.freeze({
+  households_name_idx: 'households',
+  locations_household_idx: 'locations',
+  products_household_idx: 'products',
+  products_barcode_idx: 'products',
+  purchase_receipts_household_idx: 'purchase_receipts',
+  recurring_tasks_household_idx: 'recurring_tasks',
+  shopping_lines_household_idx: 'shopping_lines',
+  stock_balances_product_location: 'stock_balances',
+  stock_movements_household_idx: 'stock_movements',
+  stock_movements_product_idx: 'stock_movements',
+  stock_movements_operation_idx: 'stock_movements',
+  task_occurrences_task_idx: 'task_occurrences',
+  task_occurrences_operation_idx: 'task_occurrences',
+  task_occurrences_household_idx: 'task_occurrences',
+});
+
+function normLength(value) {
+  return value === null || value === undefined ? null : String(value);
+}
+
+/**
+ * R2A-03: exact candidate catalog metadata verification beyond counts:
+ *   - the exact 71-column (table, column) identity set — a missing AND an
+ *     unexpected column are detected even when the total count is unchanged;
+ *   - type / length / default / nullability of the eight additive 0001 columns;
+ *   - preserved legacy shape: recurring_tasks.frequency varchar(50) NOT NULL,
+ *     legacy due_date / next_due_date (timestamp without time zone) and
+ *     supply_requirement_id (uuid) present;
+ *   - no premature task_occurrences -> households foreign key (0002/0003 are
+ *     NOT implemented here);
+ *   - index-to-table associations for the 14 explicit indexes and the 9
+ *     primary-key indexes (an index name on the wrong table fails).
+ */
+export function checkCandidateCatalogMetadata(snap) {
+  const results = [];
+  const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
+
+  // 1. Exact column identity set (names), independent of the total count.
+  const expectedIds = new Set();
+  for (const table of FIXTURE_INSERT_ORDER) {
+    for (const column of [...BASELINE_COLUMNS[table], ...(ADDITIVE_COLUMNS[table] ?? [])]) {
+      expectedIds.add(`${table}.${column}`);
+    }
+  }
+  const actualIds = snap.columns.map((c) => `${c.table_name}.${c.column_name}`);
+  const actualIdSet = new Set(actualIds);
+  const missingIds = [...expectedIds].filter((id) => !actualIdSet.has(id)).sort();
+  const unexpectedIds = actualIds.filter((id) => !expectedIds.has(id)).sort();
+  const duplicateIds = actualIds.length !== actualIdSet.size;
+  add('catalog metadata: exact 71-column identity set (no missing or unexpected columns)',
+    missingIds.length === 0 && unexpectedIds.length === 0 && !duplicateIds,
+    `missing=${missingIds.length} unexpected=${unexpectedIds.length} duplicates=${duplicateIds}`
+    + (missingIds.length ? ` missing: ${missingIds.join(', ')}` : '')
+    + (unexpectedIds.length ? ` unexpected: ${unexpectedIds.join(', ')}` : ''));
+
+  // 2. Additive 0001 column metadata: exact type / length / default / nullability.
+  for (const [name, expected] of Object.entries(EXPECTED_ADDITIVE_METADATA)) {
+    const actual = snap.columns.find((c) => `${c.table_name}.${c.column_name}` === name);
+    const ok = !!actual
+      && actual.data_type === expected.data_type
+      && normLength(actual.character_maximum_length) === normLength(expected.character_maximum_length)
+      && (actual.column_default ?? null) === expected.column_default
+      && actual.is_nullable === expected.is_nullable;
+    add(`catalog metadata: ${name}`, ok,
+      actual
+        ? `data_type=${actual.data_type} max_length=${normLength(actual.character_maximum_length)} `
+          + `default=${actual.column_default ?? '(none)'} nullable=${actual.is_nullable}`
+        : 'column missing from the snapshot');
+  }
+
+  // 3. Preserved legacy shape (baseline columns that must not change shape).
+  const freq = snap.columns.find((c) => c.table_name === 'recurring_tasks' && c.column_name === 'frequency');
+  add('catalog metadata: recurring_tasks.frequency remains character varying(50) NOT NULL',
+    !!freq && freq.data_type === 'character varying'
+      && normLength(freq.character_maximum_length) === '50' && freq.is_nullable === 'NO',
+    freq
+      ? `data_type=${freq.data_type} max_length=${normLength(freq.character_maximum_length)} nullable=${freq.is_nullable}`
+      : 'column missing from the snapshot');
+  for (const [table, column, dataType, nullable] of [
+    ['recurring_tasks', 'due_date', 'timestamp without time zone', 'YES'],
+    ['recurring_tasks', 'next_due_date', 'timestamp without time zone', 'YES'],
+    ['recurring_tasks', 'supply_requirement_id', 'uuid', 'YES'],
+  ]) {
+    const col = snap.columns.find((c) => c.table_name === table && c.column_name === column);
+    add(`catalog metadata: legacy ${table}.${column} preserved (${dataType}, nullable ${nullable})`,
+      !!col && col.data_type === dataType && col.is_nullable === nullable,
+      col ? `data_type=${col.data_type} nullable=${col.is_nullable}` : 'column missing from the snapshot');
+  }
+
+  // 4. No premature household foreign key on task_occurrences (0002/0003 are
+  //    NOT implemented here; household_id must stay without an FK).
+  const prematureFks = snap.foreignKeys.filter(
+    (fk) => fk.source_table === 'task_occurrences' && fk.target_table === 'households');
+  add('catalog metadata: task_occurrences.household_id has no premature household foreign key',
+    prematureFks.length === 0,
+    prematureFks.length ? `premature FK(s): ${prematureFks.map((fk) => fk.conname).join(', ')}` : '');
+
+  // 5. Index-to-table associations (explicit + primary-key indexes).
+  const tableByIndex = new Map(snap.indexes.map((r) => [String(r.indexname), r.tablename]));
+  const wrongAssoc = Object.entries(EXPECTED_INDEX_TABLES)
+    .filter(([name, table]) => tableByIndex.get(name) !== table)
+    .map(([name, table]) => `${name} (expected ${table}, actual ${tableByIndex.get(name) ?? '(missing)'})`);
+  add('catalog metadata: every expected explicit index is associated with its table',
+    wrongAssoc.length === 0, wrongAssoc.join('; '));
+  const wrongPkey = EXPECTED_TABLES.filter(
+    (t) => !snap.indexes.some((r) => String(r.indexname) === `${t}_pkey` && r.tablename === t));
+  add('catalog metadata: every primary-key index is associated with its table',
+    wrongPkey.length === 0, wrongPkey.length ? `wrong/missing pkey: ${wrongPkey.join(', ')}` : '');
+
+  return results;
+}
+
 // ---------------------------------------------------------------------------
 // Read-only catalog snapshot on the checked-out client
 // ---------------------------------------------------------------------------
@@ -945,6 +1154,9 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     // Catalog shape + migration history.
     const snap = await snapshot(client);
     recordPureResults(checkCatalogCounts(snap));
+    // R2A-03: exact column identity set, additive column metadata, legacy
+    // preservation, premature-FK absence and index-to-table associations.
+    recordPureResults(checkCandidateCatalogMetadata(snap));
     recordPureResults(checkHistoryAfterUpgrade(snap.history));
 
     // --- R1-02 MANDATORY verification boundary ------------------------------

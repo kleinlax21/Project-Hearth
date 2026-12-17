@@ -3,10 +3,10 @@
 ## Current Status
 
 - **Branch:** `stage-2a-maintenance-inventory`
-- **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
+- **Most recent verified commit:** `9c187b9` — fix(stage2a): validate upgrade fixtures and enforce complete fail-closed verification (WP2B-1-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2B-1-R1 — five independently identified WP2B-1 defects (R1-01…R1-05) corrected in the mock-only upgrade verification tooling; 96 mocked regression tests pass. Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; WP2A-R3 pending review.
+- **Current ticket:** Stage 2A.1B-WP2B-1-R2A — three additional independent-review findings (R2A-01…R2A-03) corrected in the mock-only upgrade verification tooling; 113 mocked regression tests pass. Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; WP2A-R3 pending review.
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -20,7 +20,8 @@
 | 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
 | 2026-12-16 | Stage 2A.1B-WP2A-R3 | **Complete, pending independent review** | CLI exit-status correction (R3-01) + falsy thrown/rejected handling (R3-02); `executeCommand` dispatch extraction; 45 mocked regression tests — all pass; mock-only, no database contacted |
 | 2026-12-17 | Stage 2A.1B-WP2B-1 | **Complete, pending independent review** | Isolated existing-household upgrade verification workflow prepared (mock-only): upgrade-target-guard (5435), deterministic two-household fixtures, upgrade runner with mandatory preconditions + baseline/upgrade/repeatability phases, safe-report redaction applied to WP2A runner; 73 mocked regression tests — all pass; no database contacted, no Docker commands |
-| 2026-12-17 | Stage 2A.1B-WP2B-1-R1 | **Complete, pending independent review** | Five independently identified defects (R1-01…R1-05) corrected in the mock-only upgrade tooling: canonical fixture UUIDs + integrity checks, `VerificationGateError` mandatory stop before the repeatability migration, complete 71-column repeatability capture, reversal-safe LEFT JOIN ownership derivation with fixture-only expectations, strict additive-default verification with coverage enforcement; 96 mocked regression tests — all pass; no database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP2B-1-R1 | **Complete — APPROVED by Codex independent review (commit `9c187b9`)** | Five independently identified defects (R1-01…R1-05) corrected in the mock-only upgrade tooling: canonical fixture UUIDs + integrity checks, `VerificationGateError` mandatory stop before the repeatability migration, complete 71-column repeatability capture, reversal-safe LEFT JOIN ownership derivation with fixture-only expectations, strict additive-default verification with coverage enforcement; 96 mocked regression tests — all pass; no database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP2B-1-R2A | **Complete, pending independent review** | Three additional independent-review findings corrected (mock-only): R2A-01 household fixture consistency checks + `insertFixtures`/integrity seam consistency; R2A-02 lossless PostgreSQL timestamp capture via server-side `to_char(col, 'YYYY-MM-DD HH24:MI:SS.US')` (application-record precision — NOT journal timestamps); R2A-03 candidate catalog metadata verification (71-column identity set, additive column metadata, legacy shape, premature-FK absence, index-to-table associations); 113 mocked regression tests — all pass; no database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -563,9 +564,42 @@ WP2A-R3 **complete, pending independent review**. WP2B remains pending separate 
 ### Limitations / remaining
 
 - Mock-only: real PostgreSQL 16 upgrade execution, the container-internal identity check, the docker-inspect port mapping and real evidence generation remain for the authorized WP2B-2 live run.
-- Remaining R2 items not addressed here: credential protection hardening, evidence file detail, journal timestamp precision, catalog metadata coverage.
-- WP2B-1-R1 is **not** independently approved; this record documents self-verification only. Prior attempt history above is retained.
+- Remaining R2 items not addressed here: credential protection hardening, evidence file detail, application-record timestamp precision (addressed by R2A-02 below), catalog metadata coverage (addressed by R2A-03 below).
+- **Status update:** WP2B-1-R1 commit `9c187b9` was **APPROVED by Codex independent review** (96/96 regression tests, 39 synthetic application records, 121 populated UUID values valid, malformed UUIDs block the first migration, incorrect thresholds/reversed ownership/missing household fields/unexpected NULL thresholds rejected). Prior attempt history above is retained.
 
 ### Status
 
-WP2B-1-R1 **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.
+WP2B-1-R1 **complete — approved by Codex independent review of `9c187b9`**. WP2B-2 (live upgrade run) remains pending separate authorization.
+
+---
+
+## Stage 2A.1B-WP2B-1-R2A — Household fixture consistency, timestamp precision and catalog metadata verification
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `9c187b9`
+**Scope:** Correction of three additional independent-review findings (R2A-01…R2A-03) in the mock-only isolated upgrade verification tooling (`tools/migration-recovery/`). **MOCK-ONLY: no live database connections of any kind; no Docker commands; no real migrations executed; no evidence files written by tests.** The live upgrade run remains WP2B-2, pending separate authorization.
+### Independent-review context
+
+Codex independently verified and APPROVED WP2B-1-R1 (`9c187b9`): 96/96 regression tests, 39 synthetic application records, 121 populated UUID values valid against the original SQL UUID column definitions, malformed UUIDs blocking the first migration, incorrect thresholds blocking repeatability, reversed household ownership blocking repeatability, and missing household fields / unexpected NULL thresholds rejected. R2A corrects three additional findings assigned from that review.
+
+### Findings corrected
+
+- **R2A-01 — household fixture consistency.** `checkFixtureIntegrity()` accepted a stock movement whose `household_id` belonged to Household B while its product and location belonged to Household A, and accepted a Household A shopping line referencing a Household B product (both reproduced against the pre-correction code: the cross-household shopping product produced ZERO failed checks). Added integrity checks: stock movement product/location belong to the movement household (NULL locations remain permitted where 0000 allows); stock balance product and location belong to the same household; populated shopping-line `product_id` belongs to the line's household. Existing checks (location parent, purchase receipt, occurrence ownership via `recurring_tasks`) are preserved. Malformed references produce failed checks, never uncontrolled exceptions. **Seam consistency fix:** `insertFixtures` previously read the module-level `FIXTURES` directly while integrity validated `seams.fixtures`; insertion now reads the same seam dataset, so a test fixture override can never diverge between validation and insertion. Production dataset unchanged at 39 records.
+- **R2A-02 — lossless PostgreSQL timestamp comparison.** The installed pg driver's OID 1114 parser converts timestamp WITHOUT time zone values to JavaScript `Date` (millisecond precision): the Codex reproduction confirmed `2026-01-01 12:00:00.123001` and `2026-01-01 12:00:00.123999` became IDENTICAL Date values (reproduced locally against the installed driver). This affected APPLICATION-RECORD timestamp columns during verification — it does NOT concern Drizzle migration journal timestamps (the earlier "journal timestamp precision" phrasing in records above was inaccurate and is corrected here). Fix: capture queries (`captureOriginalRows`, `captureAllRows`) now format every timestamp column server-side via `to_char(col, 'YYYY-MM-DD HH24:MI:SS.US')` (new `TIMESTAMP_COLUMNS` map in `fixtures.mjs`; `captureColumnExpressions` in the runner). Properties: exactly six fractional decimals, no local-timezone conversion, SQL NULL preserved, missing fields still distinguished from NULL, identical representation on both sides of every comparison, no global pg type parser changes, no application-runtime or schema changes, no new dependencies.
+- **R2A-03 — candidate catalog metadata.** New `checkCandidateCatalogMetadata()` verifies: the exact 71-column (table, column) identity set (missing AND unexpected columns detected even when the total count is unchanged); the eight additive 0001 column definitions (type / length / default / nullability — confirmed against the preserved `0001_additive_stage2a.sql` and the WP2A Scenario A evidence snapshot, inspected read-only); preserved legacy shape (`frequency` varchar(50) NOT NULL, legacy `due_date`/`next_due_date`/`supply_requirement_id`); absence of a premature `task_occurrences -> households` foreign key (0002/0003 not implemented); index-to-table associations for the 14 explicit and 9 primary-key indexes (an index name on the wrong table fails). Failed catalog checks feed the existing R1-02 gate and stop execution before the repeatability migration (regression-tested: migrator invocation count 2).
+
+### Baseline reproductions (before correction)
+
+- R2A-01: cross-household shopping product and cross-household balance location produced ZERO failed integrity checks; the movement case was caught only incidentally by balance-total reconciliation.
+- R2A-02: installed pg `getTypeParser(1114)` mapped `.123001` and `.123999` to one identical Date.
+- R2A-03: a complete 71-column snapshot with wrong additive metadata (bigint / default '9' / nullable) passed the count-based catalog check.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **113/113 PASS, exit 0** (96 preserved + 17 new: 6 R2A-01, 4 R2A-02, 7 R2A-03).
+- `node --check` clean on all touched modules; `git diff --check` reports only the pre-existing `AGENTS.md` EOF blank line (pre-existing working-tree change, untouched).
+
+### Limitations / remaining
+
+- Mock-only: the mock emulates the production `to_char` capture behavior; actual PostgreSQL 16 `to_char` formatting against a live target is confirmed during the authorized WP2B-2 run. Real PostgreSQL upgrade execution, the container-internal identity check, the docker-inspect port mapping and real evidence generation remain for WP2B-2.
+- Remaining R2B items (explicitly assigned elsewhere): credential protection hardening, evidence file detail.
+- WP2B-1-R2A is **not** independently approved; this record documents self-verification only.

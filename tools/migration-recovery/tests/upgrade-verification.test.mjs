@@ -44,6 +44,8 @@ import {
   checkStockBalanceThresholds,
   checkHistoryAfterUpgrade,
   checkCatalogCounts,
+  checkCandidateCatalogMetadata,
+  captureColumnExpressions,
 } from '../run-upgrade-verification.mjs';
 import {
   checkFixtureIntegrity,
@@ -51,12 +53,15 @@ import {
   FIXTURE_INSERT_ORDER,
   FIXTURE_ROW_COUNTS,
   BASELINE_COLUMNS,
+  TIMESTAMP_COLUMNS,
   UUID_COLUMNS,
   NULLABLE_UUID_COLUMNS,
   UUID_PATTERN,
   isValidUuid,
   MOV,
   OCC_OP,
+  SHOP,
+  BAL,
   EXPECTED_OCCURRENCE_OWNERSHIP,
   EXPECTED_TASK_IDS,
   EXPECTED_BALANCE_IDS,
@@ -109,8 +114,8 @@ const CORRECT_IDENTITY = {
 //     ADD COLUMN ... DEFAULT semantics).
 // ---------------------------------------------------------------------------
 
-// Additive 0001 columns absent from the baseline schema, with the defaults
-// PostgreSQL would apply to pre-existing rows.
+// Additive 0001 column defaults that PostgreSQL applies to pre-existing rows
+// once ALTER TABLE ADD COLUMN ... DEFAULT runs (emulated by the mock).
 const ADDITIVE_DEFAULTS = {
   recurring_tasks: {
     interval_days: '1',
@@ -124,35 +129,50 @@ const ADDITIVE_DEFAULTS = {
   task_occurrences: { household_id: null },
 };
 
+// Additive 0001 columns absent from the baseline schema, with the ACTUAL
+// PostgreSQL 16 information_schema representations (confirmed read-only
+// against the WP2A Scenario A evidence snapshot): node-postgres returns
+// integer defaults as strings; the varchar default carries its cast suffix.
 const ADDITIVE_COLUMN_ROWS = [
-  ['recurring_tasks', 'interval_days'],
-  ['recurring_tasks', 'start_mode'],
-  ['recurring_tasks', 'start_date'],
-  ['recurring_tasks', 'supply_product_id'],
-  ['recurring_tasks', 'supply_location_id'],
-  ['recurring_tasks', 'supply_quantity'],
-  ['stock_balances', 'threshold'],
-  ['task_occurrences', 'household_id'],
-].map(([table_name, column_name]) => ({
+  ['recurring_tasks', 'interval_days', 'integer', null, '1', 'NO'],
+  ['recurring_tasks', 'start_mode', 'character varying', 20, "'date'::character varying", 'NO'],
+  ['recurring_tasks', 'start_date', 'timestamp without time zone', null, null, 'YES'],
+  ['recurring_tasks', 'supply_product_id', 'uuid', null, null, 'YES'],
+  ['recurring_tasks', 'supply_location_id', 'uuid', null, null, 'YES'],
+  ['recurring_tasks', 'supply_quantity', 'integer', null, '1', 'NO'],
+  ['stock_balances', 'threshold', 'integer', null, '0', 'NO'],
+  ['task_occurrences', 'household_id', 'uuid', null, null, 'YES'],
+].map(([table_name, column_name, data_type, character_maximum_length, column_default, is_nullable]) => ({
   table_name,
   column_name,
-  data_type: 'integer',
-  character_maximum_length: null,
-  column_default: null,
-  is_nullable: 'YES',
+  data_type,
+  character_maximum_length,
+  column_default,
+  is_nullable,
 }));
+
+// Baseline columns whose metadata is verified by R2A-03 checks must carry the
+// actual PostgreSQL 16 representations; every other baseline column keeps the
+// generic placeholder shape (counts-only verification).
+const BASELINE_COLUMN_METADATA = {
+  'recurring_tasks.frequency': { data_type: 'character varying', character_maximum_length: 50, is_nullable: 'NO' },
+  'recurring_tasks.due_date': { data_type: 'timestamp without time zone', is_nullable: 'YES' },
+  'recurring_tasks.next_due_date': { data_type: 'timestamp without time zone', is_nullable: 'YES' },
+  'recurring_tasks.supply_requirement_id': { data_type: 'uuid', is_nullable: 'YES' },
+};
 
 function baselineColumnRows() {
   const rows = [];
   for (const table of FIXTURE_INSERT_ORDER) {
     for (const column of BASELINE_COLUMNS[table]) {
+      const override = BASELINE_COLUMN_METADATA[`${table}.${column}`] ?? {};
       rows.push({
         table_name: table,
         column_name: column,
-        data_type: 'text',
-        character_maximum_length: null,
-        column_default: null,
-        is_nullable: 'YES',
+        data_type: override.data_type ?? 'text',
+        character_maximum_length: override.character_maximum_length ?? null,
+        column_default: override.column_default ?? null,
+        is_nullable: override.is_nullable ?? 'YES',
       });
     }
   }
@@ -187,6 +207,46 @@ function happyIndexRows() {
   return [...EXPECTED_INDEXES.map((indexname) => ({ indexname, tablename: tableFor(indexname) })), ...pkeyRows];
 }
 
+// R2A-02: split a SELECT column list on TOP-LEVEL commas only — to_char(...)
+// expressions contain a comma inside their function arguments, so a naive
+// split would corrupt them.
+function splitTopLevelExpressions(list) {
+  const parts = [];
+  let current = '';
+  let depth = 0;
+  let inQuote = false;
+  for (const ch of list) {
+    if (ch === "'") inQuote = !inQuote;
+    if (!inQuote && ch === '(') depth += 1;
+    if (!inQuote && ch === ')') depth -= 1;
+    if (ch === ',' && depth === 0 && !inQuote) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim() !== '') parts.push(current);
+  return parts.map((p) => p.trim());
+}
+
+// Matches a to_char(timestamp column, '<format>') AS "alias" projection
+// expression (the query text is lowercased before matching).
+const TO_CHAR_EXPR = /^to_char\("([a-z_]+)",\s*'[^']*'\)\s+as\s+"([a-z_]+)"$/;
+
+// R2A-02: emulate PostgreSQL to_char(timestamp, 'YYYY-MM-DD HH24:MI:SS.US'):
+// exactly six fractional decimal places; SQL NULL stays SQL NULL. This is the
+// mock's representation of the production capture query's server-side
+// formatting; actual PostgreSQL to_char behaviour against a live target is
+// verified during the authorized WP2B-2 run (documented limitation).
+function mockToCharTimestamp(value) {
+  if (value === null || value === undefined) return null;
+  const m = String(value).match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d+))?$/);
+  if (!m) return String(value); // pass through unexpected shapes unchanged
+  const frac = (m[2] ?? '').padEnd(6, '0').slice(0, 6);
+  return `${m[1]}.${frac}`;
+}
+
 function upgradeMock(options = {}) {
   const {
     identity = {},
@@ -195,6 +255,7 @@ function upgradeMock(options = {}) {
     seedHistoryTable = false,
     failInsertTable = null,
     corruptOwnership = null,
+    corruptCatalog = null,
   } = options;
 
   const state = {
@@ -258,17 +319,21 @@ function upgradeMock(options = {}) {
       }
       if (lower.includes('information_schema.columns')) {
         // Additive 0001 columns exist only once the upgrade was applied.
-        return {
-          rows: state.upgraded
-            ? [...baselineColumnRows(), ...ADDITIVE_COLUMN_ROWS]
-            : baselineColumnRows(),
-        };
+        let rows = state.upgraded
+          ? [...baselineColumnRows(), ...ADDITIVE_COLUMN_ROWS]
+          : baselineColumnRows();
+        if (corruptCatalog?.columns) rows = corruptCatalog.columns(rows);
+        return { rows };
       }
       if (lower.includes('pg_constraint')) {
-        return { rows: happyFkRows() };
+        let rows = happyFkRows();
+        if (corruptCatalog?.foreignKeys) rows = corruptCatalog.foreignKeys(rows);
+        return { rows };
       }
       if (lower.includes('pg_indexes')) {
-        return { rows: happyIndexRows() };
+        let rows = happyIndexRows();
+        if (corruptCatalog?.indexes) rows = corruptCatalog.indexes(rows);
+        return { rows };
       }
       // Fixture count verification.
       if (lower.includes('count(*)')) {
@@ -322,20 +387,30 @@ function upgradeMock(options = {}) {
         (state.rows[table] ??= []).push(row);
         return { rows: [] };
       }
-      // Generic SELECT projection over stored fixture rows.
+      // Generic SELECT projection over stored fixture rows. R2A-02: capture
+      // queries format timestamp columns server-side via
+      // to_char(col, 'YYYY-MM-DD HH24:MI:SS.US'); the mock emulates that
+      // exact formatting so the production capture/comparison path is tested.
       const select = lower.match(/^select (.+?) from ([a-z_]+)(.*)$/i);
       if (select) {
         const [, collist, table, rest] = select;
         const stored = state.rows[table] ?? [];
-        const cols = collist.split(',').map((c) => c.trim().replace(/"/g, ''));
+        const exprs = splitTopLevelExpressions(collist);
         const rows = stored.map((r) => {
           const out = {};
-          for (const c of cols) {
-            out[c] = c in r ? r[c] : null;
+          for (const expr of exprs) {
+            const toChar = expr.match(TO_CHAR_EXPR);
+            const c = toChar ? toChar[2] : expr.replace(/"/g, '');
+            const src = toChar ? toChar[1] : c;
+            let value = src in r ? r[src] : null;
+            if (toChar && value !== null && value !== undefined) {
+              value = mockToCharTimestamp(value);
+            }
+            out[c] = value;
             // Emulate ALTER TABLE ADD COLUMN ... DEFAULT for pre-existing rows.
             if (state.upgraded) {
               const defs = ADDITIVE_DEFAULTS[table] ?? {};
-              if (defs[c] !== undefined && !(c in r)) out[c] = defs[c];
+              if (defs[c] !== undefined && !(src in r)) out[c] = defs[c];
             }
           }
           return out;
@@ -1330,4 +1405,447 @@ test('R1-03: Codex threshold reproduction — threshold 0 before repeat, 9 durin
   assert.ok(lines.some((l) => l.includes('RESULT: FAIL')));
   assert.ok(lines.some((l) => l.startsWith('FAIL') && l.includes('repeatability')),
     'the repeatability data comparison check must be recorded as FAIL');
+});
+
+// ---------------------------------------------------------------------------
+// R2A-01 — Household fixture consistency (corrupted/future fixtures)
+// ---------------------------------------------------------------------------
+
+function corruptedFixtures(mutate) {
+  const corrupted = JSON.parse(JSON.stringify(FIXTURES));
+  mutate(corrupted);
+  return corrupted;
+}
+
+function failedIntegrityLabels(results) {
+  return results.filter((r) => !r.ok).map((r) => r.label);
+}
+
+test('R2A-01: cross-household stock movement household/product/location fails integrity', () => {
+  // Codex reproduction: a movement whose household is B while its product and
+  // location belong to A.
+  const byHousehold = corruptedFixtures((f) => {
+    f.stock_movements[0].household_id = HOUSEHOLD_B;
+  });
+  let labels = failedIntegrityLabels(checkFixtureIntegrity(byHousehold));
+  assert.ok(labels.includes('fixtures: stock movement products belong to the movement household'),
+    `movement-product household check must fail: ${labels.join('; ')}`);
+  assert.ok(labels.includes('fixtures: stock movement locations belong to the movement household (NULL permitted)'),
+    `movement-location household check must fail: ${labels.join('; ')}`);
+
+  // A movement keeping household A but referencing a Household B product.
+  const byProduct = corruptedFixtures((f) => {
+    f.stock_movements[0].product_id = PROD.B_FILTER;
+  });
+  labels = failedIntegrityLabels(checkFixtureIntegrity(byProduct));
+  assert.ok(labels.includes('fixtures: stock movement products belong to the movement household'));
+
+  // A movement keeping household A but referencing a Household B location.
+  const byLocation = corruptedFixtures((f) => {
+    f.stock_movements[0].location_id = LOC.B_KITCHEN;
+  });
+  labels = failedIntegrityLabels(checkFixtureIntegrity(byLocation));
+  assert.ok(labels.includes('fixtures: stock movement locations belong to the movement household (NULL permitted)'));
+});
+
+test('R2A-01: cross-household shopping product and balance references fail integrity', () => {
+  // Codex reproduction: a Household A shopping line referencing a Household B
+  // product.
+  const line = corruptedFixtures((f) => {
+    f.shopping_lines[0].product_id = PROD.B_FILTER;
+  });
+  let labels = failedIntegrityLabels(checkFixtureIntegrity(line));
+  assert.ok(labels.includes('fixtures: shopping line products belong to the shopping line household (NULL permitted)'),
+    `cross-household shopping product must fail: ${labels.join('; ')}`);
+
+  // A stock balance whose product (A) and location (B) belong to different
+  // households.
+  const balance = corruptedFixtures((f) => {
+    f.stock_balances[0].location_id = LOC.B_KITCHEN;
+  });
+  labels = failedIntegrityLabels(checkFixtureIntegrity(balance));
+  assert.ok(labels.includes('fixtures: stock balance product and location belong to the same household'),
+    `cross-household balance must fail: ${labels.join('; ')}`);
+});
+
+test('R2A-01: cross-household location parent and purchase receipt fail integrity', () => {
+  const parent = corruptedFixtures((f) => {
+    f.locations[0].parent_id = LOC.B_KITCHEN; // A garage -> B kitchen parent
+  });
+  let labels = failedIntegrityLabels(checkFixtureIntegrity(parent));
+  assert.ok(labels.includes('fixtures: location parent references resolve within the same household'),
+    `cross-household location parent must fail: ${labels.join('; ')}`);
+
+  const receipt = corruptedFixtures((f) => {
+    f.purchase_receipts[0].household_id = HOUSEHOLD_B; // receipt for an A line
+  });
+  labels = failedIntegrityLabels(checkFixtureIntegrity(receipt));
+  assert.ok(labels.includes('fixtures: receipts reference same-household shopping lines'),
+    `cross-household receipt must fail: ${labels.join('; ')}`);
+});
+
+test('R2A-01: valid permitted NULL relationships remain accepted', () => {
+  // The production dataset (with its permitted NULLs: shopping-line product,
+  // movement location, legacy fields) passes every integrity check.
+  assert.deepEqual(failedIntegrityLabels(checkFixtureIntegrity()), []);
+
+  // A NULL movement location is schema-permitted (0000: stock_movements
+  // location_id is nullable) — the household-consistency checks must accept
+  // it; only movement-total reconciliation may react.
+  const nullLocation = corruptedFixtures((f) => {
+    f.stock_movements[0].location_id = null;
+  });
+  const labels = failedIntegrityLabels(checkFixtureIntegrity(nullLocation));
+  assert.ok(!labels.some((l) => l.includes('stock movement locations belong to the movement household')),
+    `NULL movement location must remain accepted: ${labels.join('; ')}`);
+  assert.ok(!labels.some((l) => l.includes('stock movement products belong to the movement household')));
+});
+
+test('R2A-01: invalid fixture relationships prevent the first migrator invocation', async () => {
+  const corrupted = corruptedFixtures((f) => {
+    f.stock_movements[0].household_id = HOUSEHOLD_B; // B household, A product/location
+    f.shopping_lines[0].product_id = PROD.B_FILTER; // cross-household product
+  });
+  configureSeams({ fixtures: corrupted });
+  const harness = upgradeHarness();
+  useMocks(harness);
+  let migrateCalls = 0;
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({
+        client: harness.mock.client,
+        migrateFn: async (db, config) => { migrateCalls += 1; return realMigrate(db, config); },
+      }),
+      /fixture integrity/,
+    );
+  });
+  assert.equal(migrateCalls, 0, 'malformed fixture relationships must block the FIRST migration');
+  assert.equal(harness.mock.state.tables.size, 0, 'nothing may be created on the target');
+  assert.ok(failedChecks().some((r) => r.label.includes('stock movement products belong to the movement household')));
+  assert.ok(failedChecks().some((r) => r.label.includes('shopping line products belong to the shopping line household')));
+});
+
+test('R2A-01: fixture insertion uses the same dataset as integrity validation', async () => {
+  // An integrity-valid fixture override must be the dataset actually inserted
+  // (insertFixtures reads the same seam as checkFixtureIntegrity).
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const overridden = corruptedFixtures((f) => {
+    f.shopping_lines[0].name = 'R2A-OVERRIDE-NAME';
+  });
+  configureSeams({ fixtures: overridden });
+  const capture = captureConsole();
+  await capture.run(() =>
+    coreUpgradeScenario({
+      client: harness.mock.client,
+      migrateFn: (db, config) => realMigrate(db, config),
+    }));
+  const inserted = harness.mock.state.rows.shopping_lines.find((r) => r.id === SHOP.A_FILTER_LINE);
+  assert.ok(inserted, 'the overridden line must have been inserted');
+  assert.equal(inserted.name, 'R2A-OVERRIDE-NAME',
+    'inserted rows must come from the validated seam dataset, not module FIXTURES');
+});
+
+// ---------------------------------------------------------------------------
+// R2A-02 — Lossless PostgreSQL timestamp capture/comparison
+//
+// The installed pg driver parses PostgreSQL OID 1114 (timestamp without time
+// zone) into JavaScript Date values with MILLISECOND precision: the Codex
+// reproduction showed 2026-01-01 12:00:00.123001 and .123999 collapsing to
+// one Date. The production capture queries therefore format every timestamp
+// column server-side with to_char(col, 'YYYY-MM-DD HH24:MI:SS.US'); these
+// tests exercise that ACTUAL capture/comparison path (the mock emulates the
+// exact to_char formatting; live PostgreSQL confirmation is a WP2B-2 item).
+// ---------------------------------------------------------------------------
+
+test('R2A-02: capture queries wrap exactly the timestamp columns in to_char', () => {
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const ts = new Set(TIMESTAMP_COLUMNS[table] ?? []);
+    const exprs = captureColumnExpressions(table, BASELINE_COLUMNS[table]);
+    assert.equal(exprs.length, BASELINE_COLUMNS[table].length, 'explicit column ordering preserved');
+    for (const expr of exprs) {
+      const m = expr.match(/^to_char\("([a-z_]+)", '([^']+)'\) AS "([a-z_]+)"$/);
+      if (m) {
+        assert.equal(m[1], m[3], 'the alias preserves the column name');
+        assert.ok(ts.has(m[1]), `only timestamp columns are wrapped: ${table}.${m[1]}`);
+        assert.equal(m[2], 'YYYY-MM-DD HH24:MI:SS.US');
+      } else {
+        assert.ok(!ts.has(expr.replace(/"/g, '')), `non-timestamp columns stay verbatim: ${expr}`);
+      }
+    }
+  }
+});
+
+test('R2A-02: microsecond-distinct timestamps remain distinct through the production capture path', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  // Codex reproduction values: these two timestamps become IDENTICAL
+  // JavaScript Date values under the pg OID 1114 parser, but must remain
+  // distinct six-decimal strings through the capture path.
+  const fixtures = corruptedFixtures((f) => {
+    f.households[0].created_at = '2026-01-01 12:00:00.123001';
+    f.households[1].created_at = '2026-01-01 12:00:00.123999';
+    // Zero fractional seconds and an identical-microsecond pair:
+    f.products[0].created_at = '2026-01-01 12:00:00';
+    f.products[1].created_at = '2026-01-01 12:00:00.123456';
+    f.products[2].created_at = '2026-01-01 12:00:00.123456';
+  });
+  configureSeams({ fixtures });
+  const capture = captureConsole();
+  const result = await capture.run(() =>
+    coreUpgradeScenario({
+      client: harness.mock.client,
+      migrateFn: (db, config) => realMigrate(db, config),
+    }));
+
+  const createdIdx = BASELINE_COLUMNS.households.indexOf('created_at');
+  const a = result.before.households[0][createdIdx];
+  const b = result.before.households[1][createdIdx];
+  assert.equal(a, '2026-01-01 12:00:00.123001');
+  assert.equal(b, '2026-01-01 12:00:00.123999');
+  assert.notEqual(a, b, 'microsecond-distinct timestamps must remain distinct');
+  // After the upgrade the same representation is used on both sides.
+  assert.equal(result.after.households[0][createdIdx], a);
+  assert.equal(result.after.households[1][createdIdx], b);
+  assert.deepEqual(result.before, result.after, 'no spurious change is introduced');
+
+  // Zero fractional seconds gain exactly six decimal places.
+  const productIdx = BASELINE_COLUMNS.products.indexOf('created_at');
+  assert.equal(result.before.products[0][productIdx], '2026-01-01 12:00:00.000000');
+  // Identical microsecond values capture identically.
+  assert.equal(result.before.products[1][productIdx], result.before.products[2][productIdx]);
+  assert.equal(result.before.products[1][productIdx], '2026-01-01 12:00:00.123456');
+
+  // SQL NULL stays SQL NULL (never conflated with missing or zeroed values).
+  const lastMovementIdx = BASELINE_COLUMNS.stock_balances.indexOf('last_movement_at');
+  const nullBalance = result.before.stock_balances.find((r) => r[0] === BAL.A_FILTER_TRUCK);
+  assert.equal(nullBalance[lastMovementIdx], null);
+  // Missing fields stay distinguishable from SQL NULL at the normalization layer.
+  assert.equal(normalizeValue(undefined), '<<missing-field>>');
+  assert.equal(normalizeValue(null), null);
+});
+
+test('R2A-02: microsecond-only change between legacy-preservation captures fails the gate', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const fixtures = corruptedFixtures((f) => {
+    f.households[0].created_at = '2026-01-01 12:00:00.123001';
+    f.households[1].created_at = '2026-01-01 12:00:00.123999';
+  });
+  configureSeams({ fixtures });
+  let migrateCalls = 0;
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({
+        client: harness.mock.client,
+        migrateFn: async (db, config) => {
+          migrateCalls += 1;
+          const result = await realMigrate(db, config);
+          if (migrateCalls === 2) {
+            // A microsecond-only change during the upgrade phase. Under the
+            // old Date-based comparison (.123001 vs .123999) this was
+            // INVISIBLE; the to_char capture path must detect it.
+            harness.mock.state.rows.households[0].created_at = '2026-01-01 12:00:00.123999';
+          }
+          return result;
+        },
+      }),
+      (err) => err.name === 'VerificationGateError',
+    );
+  });
+  assert.equal(migrateCalls, 2, 'the gate must stop execution before the repeatability migration');
+  assert.ok(failedChecks().some((r) => r.label === 'data preserved: households'),
+    'the microsecond-only change must fail the households preservation check');
+});
+
+test('R2A-02: microsecond-only change during repeatability exits 1', async () => {
+  const harness = upgradeHarness();
+  let migrateCalls = 0;
+  configureSeams({
+    poolFactory: () => harness.pool,
+    evidenceDir: null,
+    migrateFn: async (db, config) => {
+      migrateCalls += 1;
+      const result = await realMigrate(db, config);
+      if (migrateCalls === 3) {
+        harness.mock.state.rows.households[0].created_at = '2026-01-01 12:00:00.999999';
+      }
+      return result;
+    },
+  });
+  const capture = captureConsole();
+  const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+  assert.equal(exitCode, 1, 'a microsecond-only change during repeatability must fail');
+  assert.equal(migrateCalls, 3);
+  assert.ok(capture.lines.some((l) => l.includes('RESULT: FAIL')));
+});
+
+// ---------------------------------------------------------------------------
+// R2A-03 — Candidate catalog metadata verification
+// ---------------------------------------------------------------------------
+
+function corruptCatalogColumn(rows, table, column, patch) {
+  return rows.map((r) => (r.table_name === table && r.column_name === column ? { ...r, ...patch } : r));
+}
+
+function goodCatalogSnap() {
+  return {
+    tables: EXPECTED_TABLES,
+    columns: [...baselineColumnRows(), ...ADDITIVE_COLUMN_ROWS],
+    foreignKeys: happyFkRows(),
+    indexes: happyIndexRows(),
+    history: [],
+  };
+}
+
+function failedMetadataLabels(snap) {
+  return checkCandidateCatalogMetadata(snap).filter((r) => !r.ok).map((r) => r.label);
+}
+
+test('R2A-03: the actual-shape catalog snapshot passes every metadata check', () => {
+  assert.deepEqual(failedMetadataLabels(goodCatalogSnap()), []);
+});
+
+test('R2A-03: incorrect additive type, varchar length, default and nullability are detected', () => {
+  // Incorrect additive column type (interval_days integer -> bigint).
+  let snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'recurring_tasks', 'interval_days', { data_type: 'bigint' }) };
+  assert.ok(failedMetadataLabels(snap).some((l) => l === 'catalog metadata: recurring_tasks.interval_days'));
+
+  // Incorrect varchar length (start_mode varchar(20) -> varchar(10)).
+  snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'recurring_tasks', 'start_mode', { character_maximum_length: 10 }) };
+  assert.ok(failedMetadataLabels(snap).some((l) => l === 'catalog metadata: recurring_tasks.start_mode'));
+
+  // Incorrect additive defaults (threshold 0 -> 9; start_mode default removed).
+  snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    corruptCatalogColumn(goodCatalogSnap().columns, 'stock_balances', 'threshold', { column_default: '9' }),
+    'recurring_tasks', 'start_mode', { column_default: null }) };
+  let labels = failedMetadataLabels(snap);
+  assert.ok(labels.some((l) => l === 'catalog metadata: stock_balances.threshold'));
+  assert.ok(labels.some((l) => l === 'catalog metadata: recurring_tasks.start_mode'));
+
+  // Incorrect nullability (start_date nullable -> NOT NULL).
+  snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'recurring_tasks', 'start_date', { is_nullable: 'NO' }) };
+  assert.ok(failedMetadataLabels(snap).some((l) => l === 'catalog metadata: recurring_tasks.start_date'));
+});
+
+test('R2A-03: missing AND unexpected columns are detected even with an unchanged count', () => {
+  // Rename one baseline column identity: the total count stays 71.
+  const snap = {
+    ...goodCatalogSnap(),
+    columns: goodCatalogSnap().columns.map((r) =>
+      r.table_name === 'households' && r.column_name === 'timezone'
+        ? { ...r, column_name: 'unexpected_col' }
+        : r),
+  };
+  assert.equal(snap.columns.length, 71, 'the count is unchanged');
+  assert.ok(checkCatalogCounts(snap).every((r) => r.ok), 'the count-only check cannot see this');
+  assert.ok(failedMetadataLabels(snap).some((l) => l.startsWith('catalog metadata: exact 71-column identity set')));
+});
+
+test('R2A-03: premature occurrence household_id default / NOT NULL are rejected', () => {
+  // 0002/0003 are NOT implemented here: household_id must stay nullable with
+  // no default and no premature household foreign key.
+  let snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'task_occurrences', 'household_id',
+    { column_default: "'aaaaaaaa-0000-4000-8000-000000000001'::uuid" }) };
+  assert.ok(failedMetadataLabels(snap).some((l) => l === 'catalog metadata: task_occurrences.household_id'));
+
+  snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'task_occurrences', 'household_id', { is_nullable: 'NO' }) };
+  assert.ok(failedMetadataLabels(snap).some((l) => l === 'catalog metadata: task_occurrences.household_id'));
+
+  snap = {
+    ...goodCatalogSnap(),
+    foreignKeys: [...happyFkRows(), {
+      conname: 'task_occurrences_household_id_households_id_fk',
+      source_table: 'task_occurrences', target_table: 'households', confdeltype: 'c',
+    }],
+  };
+  assert.ok(failedMetadataLabels(snap).some(
+    (l) => l.includes('no premature household foreign key')));
+  assert.ok(checkCatalogCounts(snap).some((r) => !r.ok), 'the FK set check also rejects it');
+});
+
+test('R2A-03: shortened legacy frequency and wrong/missing index associations are rejected', () => {
+  // Legacy frequency shortened to varchar(20).
+  let snap = { ...goodCatalogSnap(), columns: corruptCatalogColumn(
+    goodCatalogSnap().columns, 'recurring_tasks', 'frequency', { character_maximum_length: 20 }) };
+  assert.ok(failedMetadataLabels(snap).some(
+    (l) => l.includes('recurring_tasks.frequency remains character varying(50)')));
+
+  // A matching index name on the WRONG table must not be accepted.
+  snap = {
+    ...goodCatalogSnap(),
+    indexes: goodCatalogSnap().indexes.map((r) =>
+      r.indexname === 'households_name_idx' ? { ...r, tablename: 'products' } : r),
+  };
+  assert.ok(failedMetadataLabels(snap).some(
+    (l) => l.includes('every expected explicit index is associated with its table')));
+
+  // A missing expected index is rejected.
+  snap = {
+    ...goodCatalogSnap(),
+    indexes: goodCatalogSnap().indexes.filter((r) => r.indexname !== 'task_occurrences_household_idx'),
+  };
+  assert.ok(failedMetadataLabels(snap).some(
+    (l) => l.includes('every expected explicit index is associated with its table')));
+});
+
+test('R2A-03: a missing expected foreign key is rejected', () => {
+  const snap = {
+    ...goodCatalogSnap(),
+    foreignKeys: happyFkRows().filter(
+      (r) => r.conname !== 'task_occurrences_task_id_recurring_tasks_id_fk'),
+  };
+  assert.ok(checkCatalogCounts(snap).some((r) => !r.ok && r.label.includes('foreign keys')));
+});
+
+test('R2A-03: failed candidate catalog checks stop execution before the repeatability migration', async () => {
+  // Incorrect additive default in the live catalog snapshot.
+  const harness = upgradeHarness({
+    corruptCatalog: {
+      columns: (rows) => corruptCatalogColumn(rows, 'stock_balances', 'threshold', { column_default: '9' }),
+    },
+  });
+  useMocks(harness);
+  let migrateCalls = 0;
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({
+        client: harness.mock.client,
+        migrateFn: async (db, config) => { migrateCalls += 1; return realMigrate(db, config); },
+      }),
+      (err) => err.name === 'VerificationGateError',
+    );
+  });
+  assert.equal(migrateCalls, 2, 'a failed catalog check must stop before the repeatability migration');
+  assert.ok(failedChecks().some((r) => r.label === 'catalog metadata: stock_balances.threshold'));
+
+  // An index associated with the wrong table also stops the workflow.
+  const harness2 = upgradeHarness({
+    corruptCatalog: {
+      indexes: (rows) => rows.map((r) =>
+        r.indexname === 'households_name_idx' ? { ...r, tablename: 'products' } : r),
+    },
+  });
+  useMocks(harness2);
+  let migrateCalls2 = 0;
+  const capture2 = captureConsole();
+  await capture2.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({
+        client: harness2.mock.client,
+        migrateFn: async (db, config) => { migrateCalls2 += 1; return realMigrate(db, config); },
+      }),
+      (err) => err.name === 'VerificationGateError',
+    );
+  });
+  assert.equal(migrateCalls2, 2);
+  assert.ok(failedChecks().some((r) => r.label.includes('index is associated with its table')));
 });
