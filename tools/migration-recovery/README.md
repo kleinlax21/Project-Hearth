@@ -512,33 +512,107 @@ suite 140/140 PASS, exit 0.
 ### Live upgrade run procedure (DOCUMENTATION ONLY — WP2B-2, not executed)
 
 The following procedure is documented for the authorized WP2B-2 live run; it
-was NOT executed in this assignment (mock-only scope).
+was NOT executed in this assignment (mock-only scope). It is not an
+authorization to run — WP2B-2 requires separate explicit authorization.
 
-1. **Credential preparation (secure).** Generate a strong password for the
-   disposable target and provide it ONLY via the environment variable
-   `HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD`. The compose file has no
-   fallback (`:?` fail-fast) and the password must never be committed,
-   logged, or pasted into reports. Redaction registers both encoded and
-   decoded-once variants (R2B-02), but the safest practice remains a
-   dedicated, single-use credential for the 5435 target only.
-2. **Start the isolated target.** `docker compose -f
-   docker-compose.migration-upgrade-test.yml up -d` — explicit project name
-   `hearth-migration-upgrade-test`, postgres:16-alpine, loopback-only
-   `127.0.0.1:5435:5432`. Verify port/container identity BEFORE any run:
-   `docker compose ps` and `docker inspect` must show the published port is
-   exactly 5435 on 127.0.0.1 and the container belongs to the
-   `hearth-migration-upgrade-test` project. Never point the runner at any
-   other port, database, or host; the upgrade guard rejects WP2A/dev/test
-   targets (5434/5432/5433) fail-closed.
-3. **Run the verification.** `node tools/migration-recovery/run-upgrade-
-   verification.mjs all` with `HEARTH_MIGRATION_UPGRADE_TEST_URL` set to the
-   isolated target URL. Expected: exit 0, run-scoped evidence finalized PASS
-   under `tools/migration-recovery/evidence-wp2b/<runId>/`.
+1. **Credential preparation (secure).** Future live execution requires BOTH
+   a dedicated credential environment configuration AND the corresponding
+   properly constructed upgrade URL:
+   - `HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD` — a strong, single-use password
+     for the disposable 5435 target only. The compose file has no fallback
+     (`:?` fail-fast). It must never be committed, logged, or pasted into
+     reports.
+   - `HEARTH_MIGRATION_UPGRADE_TEST_URL` —
+     `postgresql://hearth_upgrade_test:<password>@127.0.0.1:5435/hearth_migration_upgrade_test`,
+     constructed to match the credential above exactly.
+   Credentials must never be exposed through terminal command output or
+   reports: do not echo environment variables, and rely on the runner's
+   redaction (both encoded and decoded-once credential forms are registered)
+   rather than manual masking.
+2. **Start the isolated target; verify identity with FILTERED inspection.**
+   `docker compose -f docker-compose.migration-upgrade-test.yml up -d` —
+   explicit project name `hearth-migration-upgrade-test`, postgres:16-alpine,
+   loopback-only `127.0.0.1:5435:5432`. Verify BEFORE any run that the
+   published port is exactly 5435 on 127.0.0.1 and the container belongs to
+   the `hearth-migration-upgrade-test` project, using commands that never
+   dump the container's complete credential-bearing environment (it contains
+   `POSTGRES_PASSWORD`):
+   - `docker compose -f docker-compose.migration-upgrade-test.yml ps`
+   - `docker compose -f docker-compose.migration-upgrade-test.yml port postgres 5432`
+   - Filtered identity check, e.g.
+     `docker inspect --format '{{.Name}} {{.State.Status}} {{range $p, $conf := .NetworkSettings.Ports}}{{$p}} -> {{(index $conf 0).HostIp}}:{{(index $conf 0).HostPort}}{{end}}' <container>`
+     Never run bare `docker inspect <container>` without a format template —
+     it dumps `Config.Env`, including the database password.
+   Never point the runner at any other port, database, or host; the upgrade
+   guard rejects WP2A/dev/test targets (5434/5432/5433) fail-closed.
+3. **Run the verification in the documented order.**
+   1. `node tools/migration-recovery/run-upgrade-verification.mjs target-protection`
+      — configuration-validation only (console reporting, NO filesystem
+      mutation; R2B-R1-04). Expected: exit 0, `Checks: 19 passed, 0 failed.`
+   2. `node tools/migration-recovery/run-upgrade-verification.mjs preflight`
+      — identity + empty-database checks against the isolated target.
+   3. `node tools/migration-recovery/run-upgrade-verification.mjs all`
+      — full workflow. Expected: exit 0 and run-scoped evidence finalized
+      PASS under `tools/migration-recovery/evidence-wp2b/<runId>/`.
 4. **Stop conditions.** Any failed mandatory check stops the workflow before
    the repeatability migration (VerificationGateError); a non-zero CLI exit
-   finalizes a sanitized FAIL evidence record. On any unexpected failure,
-   STOP — do not retry against a mutated target.
-5. **No reset.** A previously populated upgrade target is REFUSED, never
-   reset. Disposable-target teardown is `docker compose ... down -v` only
-   after the run completes and evidence is preserved; the preserved WP2A
-   `evidence/` directory is never modified.
+   finalizes sanitized FAIL evidence that preserves the failed checks
+   (R2B-R1-01). On any unexpected failure, STOP — do not retry against a
+   mutated target, and never convert an incomplete run into PASS.
+5. **No reset; no routine teardown.** Existing populated upgrade targets are
+   REFUSED, never reset. There is no automatic volume deletion or teardown in
+   this procedure: never run `docker compose ... down -v` as part of a
+   successful verification. Any destructive removal of a database, container,
+   or volume requires separate explicit product-owner approval.
+6. **Evidence preservation.** Live-run evidence
+   (`evidence-wp2b/<runId>/`) and the preserved WP2A `evidence/` directory
+   are never deleted, edited, or overwritten; they remain preserved for
+   independent review. Run directories are created exclusively and are never
+   replaced by later runs.
+
+## Stage 2A.1B-WP2B-1-R2B-R1 — Independent review corrections (mock-only)
+
+Codex independently reviewed `04ff958` and partially accepted WP2B-1-R2B
+(the core evidence architecture, timestamp coverage and the encoded-password
+correction were accepted). The following independently reproduced defects
+were corrected here (mock-only: no live database, no Docker commands, no
+production evidence generation):
+
+- **R2B-R1-01 — incorrect successful evidence.** `scenarioUpgradeAll()`
+  finalized PASS unconditionally before evaluating failed checks, so a failed
+  repeatability comparison could still save a PASS record while the CLI exited
+  non-zero. There is now ONE consistent success/failure decision: a saved PASS
+  requires completion of all mandatory phases, zero failed recorded checks and
+  successful persistence of the complete evidence. `finalizePass` carries a
+  defensive fail-closed invariant (it refuses to persist PASS when supplied
+  checks contain failures or planned stages remain unreached); `finalizeFail`
+  now preserves the collected verification checks (failed labels and sanitized
+  details), and a failed repeatability comparison records the repeatability
+  stage as the failure location. Migration execution is never retried.
+- **R2B-R1-02 — safe structured serialization.** `serializePayload()` applied
+  redaction to the already-`JSON.stringify`'d document: JSON escaping let
+  quotation-mark/backslash credentials survive parsing, and unrestricted
+  replacement corrupted numeric JSON tokens (a single-character numeric secret
+  produced unparseable evidence). Redaction now happens at the recorded-VALUE
+  boundary (string values only), before serialization: numeric/boolean/null
+  types, object keys, structural fields (runId, status, timestamps) and
+  expected data are preserved exactly, while registered secrets can never
+  survive into recorded string data.
+- **R2B-R1-03 — regression invariant after live evidence.** The suite no
+  longer requires the ABSENCE of the production `evidence-wp2b/` root (that
+  assertion would fail after the first authorized live run). The invariant is
+  now non-modification: before/after recursive snapshots (including nested run
+  directories) of the production evidence locations, valid whether the root is
+  absent or already legitimately populated. The snapshot helper itself is
+  tested against an isolated temporary directory containing synthetic
+  pre-existing evidence.
+- **R2B-R1-04 — target protection.** The `target-protection` command no
+  longer writes the fixed legacy file `evidence/wp2b-target-protection.json`
+  (which a future execution would overwrite); it is configuration-validation
+  only with console reporting and zero filesystem mutation. The 19-check
+  rejection/positive-control matrix is unchanged.
+
+Regression coverage: 11 new tests in `tests/r2b-hardening.test.mjs`
+(T1–T5 successful-evidence decisions; S1–S4 serialization boundary; snapshot
+non-modification; target-protection preservation), full suite 151/151 PASS,
+exit 0.

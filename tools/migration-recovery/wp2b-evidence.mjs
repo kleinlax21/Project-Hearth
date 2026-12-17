@@ -21,9 +21,19 @@
  *      and reason (passed through safe-report redaction).
  *
  * A run that is never finalized remains status=RUNNING — it can never be
- * mistaken for PASS. Evidence JSON is human-inspectable; every persisted
- * serialization additionally passes through redactSensitive as defence in
- * depth. No external dependencies; no database; no elaborate framework.
+ * mistaken for PASS. Evidence JSON is human-inspectable.
+ *
+ * R2B-R1-02 — serialization boundary: registered secrets are sanitized at the
+ * RECORDED-VALUE boundary (record()/finalize* entry points), string values
+ * ONLY. The old whole-document redaction over the JSON.stringify'd text was
+ * incorrect: JSON escaping changes a credential's textual form (a quotation
+ * mark or backslash inside the secret survives parsing) and unrestricted
+ * replacement corrupts numeric JSON tokens (a single-character numeric secret
+ * produced an unparseable document). Value-boundary sanitization preserves
+ * every non-string type (numbers, booleans, null), object keys and the
+ * structural fields this store owns (runId, status, timestamps, stage plan)
+ * exactly, while registered secrets can never survive into recorded string
+ * data. No external dependencies; no database; no elaborate framework.
  */
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -32,10 +42,31 @@ import { redactSensitive } from './safe-report.mjs';
 
 export const EVIDENCE_SCHEMA_VERSION = 1;
 
+/**
+ * R2B-R1-02: deep value-boundary sanitization. String VALUES pass through
+ * redactSensitive; numbers, booleans and null are preserved with their exact
+ * type; arrays and plain-object structure (keys) are preserved. This is a
+ * targeted structural walk, NOT an unrestricted replacement over a serialized
+ * document.
+ */
+function sanitizeEvidenceValue(value) {
+  if (typeof value === 'string') return redactSensitive(value);
+  if (Array.isArray(value)) return value.map(sanitizeEvidenceValue);
+  if (value !== null && typeof value === 'object') {
+    const out = {};
+    for (const [key, entry] of Object.entries(value)) {
+      out[key] = sanitizeEvidenceValue(entry);
+    }
+    return out;
+  }
+  return value; // number | boolean | null | undefined — type-exact
+}
+
 function serializePayload(payload) {
-  // Defence in depth: registered secrets (encoded AND decoded credential
-  // forms) can never survive into the persisted evidence file.
-  return `${redactSensitive(JSON.stringify(payload, null, 2))}\n`;
+  // Pure structural serialization: registered-secret redaction happens at the
+  // recorded-VALUE entry points (record/finalize*), never over the serialized
+  // document (R2B-R1-02).
+  return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
 function persistAtomic(runDir, payload) {
@@ -111,31 +142,61 @@ export class UpgradeEvidenceRun {
     persistAtomic(this.runDir, this.payload);
   }
 
-  /** Record an evidence section (persisted immediately). */
+  /** Record an evidence section (sanitized at the value boundary, persisted immediately). */
   record(section, data) {
-    this.payload.sections[section] = data;
+    this.payload.sections[section] = sanitizeEvidenceValue(data);
     persistAtomic(this.runDir, this.payload);
   }
 
-  /** Finalize a VERIFIED successful run. Only this sets status=PASS. */
+  /**
+   * Finalize a VERIFIED successful run. Only this sets status=PASS.
+   *
+   * R2B-R1-01 defensive invariant (fail-closed): a saved PASS requires ZERO
+   * failed supplied checks AND every planned stage reached. Violations throw
+   * BEFORE anything is persisted — the run remains status=RUNNING on disk and
+   * can never masquerade as a successful one.
+   */
   finalizePass({ target, checks, notes } = {}) {
+    const sanitizedChecks = checks === undefined || checks === null
+      ? null
+      : sanitizeEvidenceValue(checks);
+    const failedChecks = Array.isArray(sanitizedChecks)
+      ? sanitizedChecks.filter((r) => r && r.ok === false)
+      : [];
+    const unreachedPhases = this.payload.stagePlan.filter(
+      (s) => !this.payload.stagesReached.includes(s),
+    );
+    if (failedChecks.length > 0) {
+      throw new Error(
+        `evidence finalizer invariant: refusing to persist PASS with ${failedChecks.length} failed check(s)`,
+      );
+    }
+    if (unreachedPhases.length > 0) {
+      throw new Error(
+        `evidence finalizer invariant: refusing to persist PASS with unreached planned phases: ${unreachedPhases.join(', ')}`,
+      );
+    }
     this.payload.status = 'PASS';
     this.payload.completedAt = new Date().toISOString();
     if (target !== undefined) this.payload.target = target;
     this.payload.outcome = {
       result: 'PASS',
       failure: null,
-      checks: checks ?? null,
-      notes: notes ?? null,
-      unreachedPhases: this.payload.stagePlan.filter(
-        (s) => !this.payload.stagesReached.includes(s),
-      ),
+      checks: sanitizedChecks,
+      notes: notes === undefined || notes === null ? null : sanitizeEvidenceValue(notes),
+      unreachedPhases,
     };
     persistAtomic(this.runDir, this.payload);
   }
 
-  /** Finalize a sanitized failure state. Never produces PASS. */
-  finalizeFail({ target, reason, errorName } = {}) {
+  /**
+   * Finalize a sanitized failure state. Never produces PASS.
+   *
+   * R2B-R1-01: collected verification checks are preserved on failure (they
+   * were previously discarded), including the individual failed-check labels
+   * and sanitized details.
+   */
+  finalizeFail({ target, reason, errorName, checks } = {}) {
     this.payload.status = 'FAIL';
     this.payload.completedAt = new Date().toISOString();
     if (target !== undefined) this.payload.target = target;
@@ -144,9 +205,9 @@ export class UpgradeEvidenceRun {
       failure: {
         stage: this.payload.currentStage,
         errorName: errorName ?? null,
-        reason: reason ?? null,
+        reason: reason === undefined || reason === null ? null : redactSensitive(reason),
       },
-      checks: null,
+      checks: checks === undefined || checks === null ? null : sanitizeEvidenceValue(checks),
       notes: null,
       unreachedPhases: this.payload.stagePlan.filter(
         (s) => !this.payload.stagesReached.includes(s),

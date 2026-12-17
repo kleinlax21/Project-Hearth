@@ -16,6 +16,12 @@
  *            drive non-zero exit, payload redaction, production evidence
  *            untouched.
  *
+ *   R2B-R1 — Codex independent-review corrections against 6d077eb:
+ *            false-PASS evidence on failed repeatability checks (T1..T5),
+ *            structured-serialization/redaction boundary (S1..S4),
+ *            non-modification invariant for production evidence (R2B-R1-03)
+ *            and target-protection filesystem non-mutation (R2B-R1-04).
+ *
  * Mock-only: no live database is contacted; no Docker container is started,
  * stopped or modified; no real migration runs against a real server. Every
  * test that needs an evidence root uses an fs.mkdtempSync temp directory;
@@ -219,7 +225,14 @@ function makeMockClient(options = {}) {
     seedHistoryTable = false,
     failInsertTable = null,
     corruptCatalog = null,
+    additiveDefaults = null,
   } = options;
+
+  // R2B-R1-01 T3: tests may override the additive-default values the mock
+  // synthesises for existing rows after 0001 (e.g. an invalid threshold).
+  const effectiveAdditiveDefaults = additiveDefaults
+    ? { ...ADDITIVE_DEFAULTS, ...additiveDefaults }
+    : ADDITIVE_DEFAULTS;
 
   const state = {
     tables: new Set(seedTables),
@@ -349,7 +362,7 @@ function makeMockClient(options = {}) {
             }
             out[c] = value;
             if (state.upgraded) {
-              const defs = ADDITIVE_DEFAULTS[table] ?? {};
+              const defs = effectiveAdditiveDefaults[table] ?? {};
               if (defs[c] !== undefined && !(src in r)) out[c] = defs[c];
             }
           }
@@ -440,7 +453,30 @@ function snapshotEvidenceDir(dir) {
   }
   return snap;
 }
+// R2B-R1-03: recursive snapshot of a (possibly absent, possibly populated)
+// evidence root INCLUDING nested run directories. Returns null when the root
+// does not exist, so the same invariant holds whether production evidence is
+// absent or already legitimately populated by an authorized live run.
+function snapshotEvidenceTree(dir) {
+  if (!fs.existsSync(dir)) return null;
+  const snap = {};
+  const walk = (current, prefix) => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const full = path.join(current, name);
+      const stats = fs.statSync(full);
+      if (stats.isDirectory()) {
+        walk(full, prefix ? `${prefix}/${name}` : name);
+      } else if (stats.isFile()) {
+        snap[prefix ? `${prefix}/${name}` : name] =
+          crypto.createHash('sha256').update(fs.readFileSync(full)).digest('hex');
+      }
+    }
+  };
+  walk(dir, '');
+  return snap;
+}
 const PROD_EVIDENCE_SNAPSHOT = snapshotEvidenceDir(PROD_EVIDENCE_DIR);
+const PROD_EVIDENCE_WP2B_SNAPSHOT = snapshotEvidenceTree(PROD_EVIDENCE_WP2B);
 
 beforeEach(() => {
   clearCheckResults();
@@ -454,16 +490,18 @@ afterEach(() => {
 });
 
 after(() => {
-  // R2B-03 E9: the preserved production evidence directory is untouched and
-  // no test ever creates the production evidence-wp2b/ root.
+  // R2B-03 E9 / R2B-R1-03: the preserved production evidence locations must
+  // remain UNCHANGED by the test run — whether absent before or already
+  // legitimately populated by an authorized live run.
   assert.deepEqual(
     snapshotEvidenceDir(PROD_EVIDENCE_DIR),
     PROD_EVIDENCE_SNAPSHOT,
     'production evidence directory must remain untouched',
   );
-  assert.ok(
-    !fs.existsSync(PROD_EVIDENCE_WP2B),
-    'tests must never create tools/migration-recovery/evidence-wp2b/',
+  assert.deepEqual(
+    snapshotEvidenceTree(PROD_EVIDENCE_WP2B),
+    PROD_EVIDENCE_WP2B_SNAPSHOT,
+    'production evidence-wp2b root must remain untouched (absent or populated)',
   );
 });
 // ---------------------------------------------------------------------------
@@ -699,6 +737,8 @@ test('R2B-03 E2: two runs on the same root never overwrite each other', () => {
   try {
     const run1 = createUpgradeEvidenceRun(root);
     run1.planStages(['x']);
+    run1.markStage('x'); // R2B-R1-01: the finalizer invariant requires every
+                         // planned stage reached before a saved PASS.
     run1.finalizePass({ target: 't1' });
     const run2 = createUpgradeEvidenceRun(root);
     assert.notEqual(run1.runId, run2.runId, 'run identifiers are unique');
@@ -717,6 +757,8 @@ test('R2B-03 E3: a failed run can never overwrite or masquerade as a prior PASS 
   try {
     const run1 = createUpgradeEvidenceRun(root);
     run1.planStages(['x']);
+    run1.markStage('x'); // R2B-R1-01: the finalizer invariant requires every
+                         // planned stage reached before a saved PASS.
     run1.finalizePass({ target: 't' });
     const run1Before = fs.readFileSync(path.join(run1.runDir, 'evidence.json'), 'utf8');
     const run2 = createUpgradeEvidenceRun(root);
@@ -878,8 +920,11 @@ test('R2B-03 E9: evidence suppression leaves the production evidence locations u
   assert.equal(exitCode, 0);
   assert.deepEqual(snapshotEvidenceDir(PROD_EVIDENCE_DIR), PROD_EVIDENCE_SNAPSHOT,
     'the preserved production evidence directory is untouched');
-  assert.ok(!fs.existsSync(PROD_EVIDENCE_WP2B),
-    'no test may create the production evidence-wp2b/ root');
+  // R2B-R1-03: the invariant is non-modification, NOT absence — a legitimately
+  // populated production evidence-wp2b root (authorized live run) must also
+  // remain unchanged, and no test may add to it.
+  assert.deepEqual(snapshotEvidenceTree(PROD_EVIDENCE_WP2B), PROD_EVIDENCE_WP2B_SNAPSHOT,
+    'the production evidence-wp2b root is unchanged (absent or populated)');
 });
 test('R2B-03 E10: recorded evidence sections are redacted defence-in-depth before persistence', () => {
   const root = tempRoot('r2b-e10-');
@@ -976,5 +1021,420 @@ test('R2B-03 E13: the suppression seam and run-identity contract hold across rep
       'all run directories persist side by side');
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// R2B-R1 — Codex independent-review findings against commit 6d077eb
+// (mock-only). Every scenario below drives the ACTUAL production
+// executeUpgradeCommand dispatch and READS BACK the persisted evidence file.
+// ---------------------------------------------------------------------------
+
+test('R2B-R1-01 T1: a threshold mutation during the third migration produces FAIL evidence — never PASS', async () => {
+  const root = tempRoot('r2b-r1-01-t1-');
+  try {
+    const harness = makeHarness();
+    let migrateCalls = 0;
+    configureSeams({
+      poolFactory: () => harness.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+      migrateFn: async (db, config) => {
+        migrateCalls += 1;
+        // Codex reproduction B: during the THIRD (repeatability) migration
+        // invocation, change the first simulated stock balance threshold 0->9.
+        if (migrateCalls === 3) {
+          harness.mock.state.rows.stock_balances[0].threshold = '9';
+        }
+        return realMigrate(db, config);
+      },
+    });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+    assert.equal(exitCode, 1, 'a failed repeatability check must drive a non-zero exit');
+    assert.equal(migrateCalls, 3, 'baseline + upgrade + repeatability ran exactly once each');
+    const { payload } = readRunEvidence(root);
+    assert.equal(payload.status, 'FAIL',
+      'saved evidence must NEVER be PASS when a recorded check failed');
+    assert.equal(payload.outcome.result, 'FAIL');
+    assert.equal(payload.outcome.failure.stage, 'repeatability',
+      'a failed repeatability comparison identifies the repeatability stage');
+    assert.ok(!payload.stagesReached.includes('finalization'),
+      'a failed repeatability stage is never marked successful');
+    // Failed evidence preserves the ACTUAL failed checks (label + detail).
+    const failedInEvidence = (payload.outcome.checks ?? []).filter((r) => !r.ok);
+    assert.ok(failedInEvidence.length >= 1, 'failed checks are preserved in FAIL evidence');
+    assert.ok(failedInEvidence.some((r) => r.label.includes('repeatability')),
+      'the failed repeatability check label is preserved');
+    // The observed repeatability records survive the failure.
+    const rep = payload.sections.repeatability;
+    assert.ok(rep, 'the repeatability section is preserved on failure');
+    assert.equal(rep.dataUnchanged, false);
+    assert.equal(rep.schemaUnchanged, true);
+    assert.ok(rep.dataBefore && rep.dataAfter, 'observed before/after data is preserved');
+    assert.ok(rep.schemaBefore && rep.schemaAfter, 'observed schema snapshots are preserved');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-01 T2: a migration-history mutation during the third migration produces FAIL evidence — never PASS', async () => {
+  const root = tempRoot('r2b-r1-01-t2-');
+  try {
+    const harness = makeHarness();
+    let migrateCalls = 0;
+    configureSeams({
+      poolFactory: () => harness.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+      migrateFn: async (db, config) => {
+        migrateCalls += 1;
+        // Codex reproduction C: during the THIRD migration invocation, replace
+        // the first simulated history record with a copy carrying an incorrect
+        // hash. NOTE: the installed Drizzle migrator decides pending migrations
+        // solely by created_at ordering (it never compares hashes), so the
+        // observed history state is changed via BOTH the hash and the recorded
+        // created_at — the production repeatability comparison must detect it.
+        if (migrateCalls === 3) {
+          const first = harness.mock.state.history[0];
+          harness.mock.state.history[0] = {
+            ...first,
+            hash: 'corrupted-hash-0000',
+            created_at: String(Number(first.created_at) - 1),
+          };
+        }
+        return realMigrate(db, config);
+      },
+    });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+    assert.equal(exitCode, 1, 'a failed repeatability check must drive a non-zero exit');
+    assert.equal(migrateCalls, 3, 'baseline + upgrade + repeatability ran exactly once each');
+    const { payload } = readRunEvidence(root);
+    assert.equal(payload.status, 'FAIL',
+      'saved evidence must NEVER be PASS when a recorded check failed');
+    assert.equal(payload.outcome.failure.stage, 'repeatability');
+    const failedInEvidence = (payload.outcome.checks ?? []).filter((r) => !r.ok);
+    assert.ok(failedInEvidence.some((r) => r.label.includes('repeatability')),
+      'the failed schema/history check label is preserved');
+    const rep = payload.sections.repeatability;
+    assert.equal(rep.schemaUnchanged, false, 'the observed schema change is recorded');
+    assert.equal(rep.dataUnchanged, true, 'application data was genuinely unchanged');
+    assert.notDeepEqual(rep.schemaBefore.history, rep.schemaAfter.history,
+      'the mutated history is observable in the preserved snapshots');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-01 T3: an invalid threshold immediately after 0001 fails the gate with exactly two migration invocations', async () => {
+  const root = tempRoot('r2b-r1-01-t3-');
+  try {
+    // Codex reproduction D: the additive default for stock_balances.threshold
+    // is invalid immediately after 0001.
+    const harness = makeHarness({
+      additiveDefaults: { stock_balances: { threshold: '9' } },
+    });
+    let migrateCalls = 0;
+    configureSeams({
+      poolFactory: () => harness.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+      migrateFn: async (db, config) => { migrateCalls += 1; return realMigrate(db, config); },
+    });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+    assert.equal(exitCode, 1);
+    assert.equal(migrateCalls, 2,
+      'baseline + upgrade ran; the repeatability migration was gated');
+    const { payload } = readRunEvidence(root);
+    assert.equal(payload.status, 'FAIL');
+    assert.equal(payload.outcome.failure.stage, 'verification-gate');
+    assert.ok(payload.outcome.unreachedPhases.includes('repeatability'));
+    assert.ok(payload.outcome.unreachedPhases.includes('finalization'));
+    const failedInEvidence = (payload.outcome.checks ?? []).filter((r) => !r.ok);
+    assert.ok(failedInEvidence.length >= 1, 'the failed checks are preserved in FAIL evidence');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-01 T4: the evidence finalizer refuses to save PASS with failed checks or unreached planned stages', () => {
+  const root = tempRoot('r2b-r1-01-t4-');
+  try {
+    // (a) failed recorded checks can never become a saved PASS.
+    const runA = createUpgradeEvidenceRun(root);
+    runA.planStages(['only']);
+    runA.markStage('only');
+    assert.throws(() => runA.finalizePass({ checks: [{ label: 'x', ok: false, detail: 'd' }] }),
+      /invariant/, 'a supplied failed check must refuse PASS');
+    const pA = JSON.parse(fs.readFileSync(path.join(runA.runDir, 'evidence.json'), 'utf8'));
+    assert.equal(pA.status, 'RUNNING', 'the refused finalization leaves the run RUNNING on disk');
+    // (b) unreached planned stages can never become a saved PASS.
+    const runB = createUpgradeEvidenceRun(root);
+    runB.planStages(['a', 'b']);
+    runB.markStage('a');
+    assert.throws(() => runB.finalizePass({ checks: [] }),
+      /invariant/, 'unreached planned stages must refuse PASS');
+    const pB = JSON.parse(fs.readFileSync(path.join(runB.runDir, 'evidence.json'), 'utf8'));
+    assert.equal(pB.status, 'RUNNING');
+    // (c) a fully reached run with zero failed checks saves PASS.
+    runB.markStage('b');
+    runB.finalizePass({ checks: [{ label: 'a', ok: true, detail: '' }] });
+    const pB2 = JSON.parse(fs.readFileSync(path.join(runB.runDir, 'evidence.json'), 'utf8'));
+    assert.equal(pB2.status, 'PASS');
+    assert.deepEqual(pB2.outcome.unreachedPhases, []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-01 T5: a handled failure run cannot overwrite a prior successful run', async () => {
+  const root = tempRoot('r2b-r1-01-t5-');
+  try {
+    // Run 1: healthy — exit 0, PASS saved.
+    const harness1 = makeHarness();
+    configureSeams({
+      poolFactory: () => harness1.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+    });
+    const cap1 = captureConsole();
+    const exit1 = await cap1.run(() => executeUpgradeCommand('all'));
+    assert.equal(exit1, 0);
+    const runsAfterRun1 = fs.readdirSync(root).sort();
+    assert.equal(runsAfterRun1.length, 1);
+    const run1File = path.join(root, runsAfterRun1[0], 'evidence.json');
+    const run1Bytes = fs.readFileSync(run1File, 'utf8');
+    assert.equal(JSON.parse(run1Bytes).status, 'PASS');
+    // Run 2: threshold mutation during the third invocation — exit 1, FAIL saved.
+    const harness2 = makeHarness();
+    let migrateCalls = 0;
+    configureSeams({
+      poolFactory: () => harness2.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+      migrateFn: async (db, config) => {
+        migrateCalls += 1;
+        if (migrateCalls === 3) harness2.mock.state.rows.stock_balances[0].threshold = '9';
+        return realMigrate(db, config);
+      },
+    });
+    const cap2 = captureConsole();
+    const exit2 = await cap2.run(() => executeUpgradeCommand('all'));
+    assert.equal(exit2, 1);
+    const runs = fs.readdirSync(root).sort();
+    assert.equal(runs.length, 2, 'both run directories persist side by side');
+    // Run 1's evidence is byte-identical and still PASS.
+    assert.equal(fs.readFileSync(run1File, 'utf8'), run1Bytes,
+      'a later failure run never touches a prior successful run');
+    assert.equal(JSON.parse(fs.readFileSync(run1File, 'utf8')).status, 'PASS');
+    const run2Dir = runs.find((r) => r !== runsAfterRun1[0]);
+    assert.ok(run2Dir, 'the failure run has its own directory');
+    assert.equal(JSON.parse(
+      fs.readFileSync(path.join(root, run2Dir, 'evidence.json'), 'utf8'),
+    ).status, 'FAIL');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-02 S1: a single-character numeric synthetic password preserves types and structure while the secret is redacted', () => {
+  const root = tempRoot('r2b-r1-02-s1-');
+  try {
+    // Codex reproduction A: the old whole-document redaction replaced numeric
+    // JSON tokens throughout the serialized document, corrupting it. Sanitizing
+    // at the recorded-VALUE boundary keeps every non-string type exact.
+    registerSecret('9');
+    const run = createUpgradeEvidenceRun(root);
+    run.planStages(['s']);
+    run.markStage('s');
+    run.record('numericProbe', {
+      counts: { movements: 9, balances: 5 }, // ordinary numeric data
+      flag: true,                             // ordinary boolean
+      nothing: null,                             // null
+      text: 'password 9 supplied',           // diagnostic string — secret redacted
+    });
+    const text = fs.readFileSync(path.join(run.runDir, 'evidence.json'), 'utf8');
+    const parsed = JSON.parse(text); // MUST be valid JSON after persistence
+    assert.equal(parsed.status, 'RUNNING', 'structural status field preserved');
+    assert.ok(typeof parsed.runId === 'string' && parsed.runId.length > 0,
+      'run identity preserved');
+    assert.match(parsed.startedAt, /^\d{4}-\d{2}-\d{2}T/, 'timestamp preserved');
+    assert.equal(parsed.command, 'upgrade-all');
+    // Ordinary numeric/boolean/null data is unchanged.
+    assert.equal(parsed.sections.numericProbe.counts.movements, 9);
+    assert.equal(typeof parsed.sections.numericProbe.counts.movements, 'number');
+    assert.equal(parsed.sections.numericProbe.counts.balances, 5);
+    assert.equal(parsed.sections.numericProbe.flag, true);
+    assert.equal(parsed.sections.numericProbe.nothing, null);
+    // The registered secret is redacted at the recorded-string boundary.
+    assert.ok(!String(parsed.sections.numericProbe.text).includes('9'),
+      'the secret does not survive in recorded string data');
+    assert.ok(String(parsed.sections.numericProbe.text).includes('[REDACTED-SECRET]'));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-02 S2: passwords containing a quotation mark and a backslash serialize safely', () => {
+  const root = tempRoot('r2b-r1-02-s2-');
+  try {
+    // Codex reproduction B: JSON escaping changed the secret's textual form
+    // before whole-document redaction, so the secret survived JSON.parse().
+    const QUOTE_SECRET = 'qu"ote';
+    const BACKSLASH_SECRET = 'ba\\ck';
+    registerSecret(QUOTE_SECRET);
+    registerSecret(BACKSLASH_SECRET);
+    const run = createUpgradeEvidenceRun(root);
+    run.record('diagProbe', {
+      quoted: `authentication failed for ${QUOTE_SECRET}`,
+      pathlike: `C:\\secrets\\${BACKSLASH_SECRET}\\dump`,
+      hashes: { ...APPROVED_MIGRATION_HASHES },
+    });
+    const text = fs.readFileSync(path.join(run.runDir, 'evidence.json'), 'utf8');
+    const parsed = JSON.parse(text); // valid JSON after persistence
+    assert.ok(!String(parsed.sections.diagProbe.quoted).includes(QUOTE_SECRET),
+      'the quotation-mark secret is absent after JSON.parse()');
+    assert.ok(String(parsed.sections.diagProbe.quoted).includes('[REDACTED-SECRET]'));
+    assert.ok(!String(parsed.sections.diagProbe.pathlike).includes(BACKSLASH_SECRET),
+      'the backslash secret is absent after JSON.parse()');
+    assert.ok(String(parsed.sections.diagProbe.pathlike).includes('[REDACTED-SECRET]'));
+    // Structural/expected data preserved exactly (multi-char secrets never
+    // overlap ordinary hex hashes).
+    assert.deepEqual(parsed.sections.diagProbe.hashes, APPROVED_MIGRATION_HASHES);
+    assert.equal(parsed.status, 'RUNNING');
+    assert.ok(parsed.runId);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-02 S3: encoded/decoded variants, nested structures and a full connection URL are sanitized at the value boundary', () => {
+  const root = tempRoot('r2b-r1-02-s3-');
+  try {
+    registerPasswordFromUrl(MOCK_URL);
+    const run = createUpgradeEvidenceRun(root);
+    run.record('urlProbe', {
+      nested: [{ raw: RAW_PASSWORD }, [DECODED_PASSWORD, { deep: MOCK_URL }]],
+      ordinary: { threshold: 0, enabled: false, label: 'stock_balances' },
+    });
+    const parsed = JSON.parse(
+      fs.readFileSync(path.join(run.runDir, 'evidence.json'), 'utf8'),
+    );
+    const serialized = JSON.stringify(parsed);
+    assertNoSecret(serialized, 'S3 parsed evidence');
+    // The complete connection URL's userinfo is replaced; host diagnostics survive.
+    assert.ok(serialized.includes('[REDACTED-CREDENTIALS]@'),
+      'credential-bearing URL userinfo is redacted');
+    assert.ok(serialized.includes('127.0.0.1:5435'), 'host diagnostics preserved');
+    // Ordinary numeric/boolean data is unchanged.
+    assert.equal(parsed.sections.urlProbe.ordinary.threshold, 0);
+    assert.equal(parsed.sections.urlProbe.ordinary.enabled, false);
+    assert.equal(parsed.sections.urlProbe.ordinary.label, 'stock_balances');
+    // Nested structure (keys/arrays) is preserved with secrets redacted.
+    assert.ok(Array.isArray(parsed.sections.urlProbe.nested));
+    assert.equal(parsed.sections.urlProbe.nested[0].raw, '[REDACTED-SECRET]');
+    assert.equal(parsed.sections.urlProbe.nested[1][0], '[REDACTED-SECRET]');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-02 S4: an end-to-end healthy run with a single-character numeric secret persists valid PASS evidence', async () => {
+  const root = tempRoot('r2b-r1-02-s4-');
+  try {
+    // Synthetic marker exclusively: '7' does not overlap any fixture row count.
+    registerSecret('7');
+    const harness = makeHarness();
+    configureSeams({
+      poolFactory: () => harness.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: root,
+    });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+    assert.equal(exitCode, 0,
+      `failed checks: ${failedChecks().map((r) => r.label).join('; ') || '(none)'}`);
+    const { payload } = readRunEvidence(root);
+    assert.equal(payload.status, 'PASS');
+    assert.deepEqual(payload.outcome.unreachedPhases, []);
+    // Required verification data survives with exact numeric types.
+    for (const [table, expected] of Object.entries(FIXTURE_ROW_COUNTS)) {
+      assert.equal(payload.sections.fixtureRowCounts[table], expected);
+      assert.equal(typeof payload.sections.fixtureRowCounts[table], 'number');
+    }
+    // Structural fields preserved regardless of the short secret.
+    assert.ok(payload.runId);
+    assert.equal(payload.command, 'upgrade-all');
+    assert.ok(payload.completedAt);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-03: the snapshot helper proves non-modification against synthetic pre-existing evidence', async () => {
+  const preExisting = tempRoot('r2b-r1-03-pre-');
+  const activeRoot = tempRoot('r2b-r1-03-active-');
+  try {
+    // Synthetic pre-existing production evidence, INCLUDING nested run dirs.
+    const runDir = path.join(preExisting, '2026-01-01T00-00-00-000Z-abcdef123456');
+    fs.mkdirSync(runDir, { recursive: true });
+    fs.writeFileSync(path.join(runDir, 'evidence.json'),
+      JSON.stringify({ status: 'PASS', runId: 'x' }));
+    fs.writeFileSync(path.join(preExisting, 'legacy.json'), '{"status":"PASS"}');
+    const before = snapshotEvidenceTree(preExisting);
+    assert.ok(before && typeof before === 'object');
+    assert.equal(Object.keys(before).length, 2, 'nested run files are snapshotted');
+    // A test-driven run against a DIFFERENT root must not touch the old tree.
+    const harness = makeHarness();
+    configureSeams({
+      poolFactory: () => harness.pool,
+      evidenceDir: null,
+      upgradeEvidenceDir: activeRoot,
+    });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('all'));
+    assert.equal(exitCode, 0);
+    assert.deepEqual(snapshotEvidenceTree(preExisting), before,
+      'pre-existing evidence is unchanged by the test run');
+    assert.equal(fs.readdirSync(activeRoot).length, 1,
+      'the active test root received its own run directory');
+    // The helper DETECTS modification and deletion (the invariant is meaningful).
+    fs.appendFileSync(path.join(runDir, 'evidence.json'), ' ');
+    assert.notDeepEqual(snapshotEvidenceTree(preExisting), before,
+      'a modified file is detected');
+    fs.rmSync(path.join(runDir, 'evidence.json'));
+    assert.notDeepEqual(snapshotEvidenceTree(preExisting), before,
+      'a deleted file is detected');
+    // Absent-root sentinel: null, so the same invariant holds for a root that
+    // does not exist yet.
+    assert.equal(snapshotEvidenceTree(path.join(preExisting, 'no-such-root')), null);
+  } finally {
+    fs.rmSync(preExisting, { recursive: true, force: true });
+    fs.rmSync(activeRoot, { recursive: true, force: true });
+  }
+});
+
+test('R2B-R1-04: target-protection is configuration-validation-only — preserved evidence is never overwritten', async () => {
+  const dir = tempRoot('r2b-r1-04-');
+  try {
+    // Simulate the preserved legacy evidence file that must survive ANY future
+    // execution of the production target-protection command.
+    const preserved = path.join(dir, 'wp2b-target-protection.json');
+    const preservedBytes = '{"generatedAt":"preserved","results":[]}';
+    fs.writeFileSync(preserved, preservedBytes);
+    configureSeams({ evidenceDir: dir });
+    const capture = captureConsole();
+    const exitCode = await capture.run(() => executeUpgradeCommand('target-protection'));
+    assert.equal(exitCode, 0);
+    assert.ok(capture.lines.some((l) => l.includes('Checks: 19 passed, 0 failed.')),
+      'the 19-check rejection/positive-control coverage is preserved');
+    assert.equal(fs.readFileSync(preserved, 'utf8'), preservedBytes,
+      'preserved evidence is byte-identical — target-protection never mutates the filesystem');
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['wp2b-target-protection.json'],
+      'no new evidence files are created by target-protection');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1104,13 +1104,6 @@ export async function withUpgradeClient(fn) {
   }
 }
 
-function writeEvidence(filename, payload) {
-  const dir = seams.evidenceDir;
-  if (!dir) return; // suppressed (regression tests must never write evidence)
-  fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, filename), JSON.stringify(payload, null, 2));
-}
-
 function recordPureResults(results) {
   for (const r of results) check(r.label, r.ok, r.detail);
 }
@@ -1390,10 +1383,10 @@ function scenarioUpgradeTargetProtection() {
   check('cross-guard: WP2A guard rejects the upgrade target (5435)', wp2aGuardRejected);
   results.push({ label: 'WP2A guard rejects upgrade target', ok: wp2aGuardRejected });
 
-  writeEvidence('wp2b-target-protection.json', {
-    generatedAt: new Date().toISOString(),
-    results,
-  });
+  // R2B-R1-04: configuration-validation-only — console reporting, NO
+  // filesystem mutation. The previous implementation wrote the fixed legacy
+  // filename evidence/wp2b-target-protection.json, which would overwrite the
+  // preserved evidence file on any future execution of this command.
   return results.every((r) => r.ok);
 }
 
@@ -1425,26 +1418,48 @@ async function scenarioUpgradeAll() {
     await withUpgradeClient(async (client) => {
       await coreUpgradeScenario({ client, migrateFn: seams.migrateFn, evidence: store });
     });
+    // R2B-R1-01: ONE consistent success/failure decision. A saved PASS requires
+    // completion of all mandatory phases, zero failed recorded checks, and
+    // successful persistence of the complete evidence. Any failed recorded
+    // verification check produces FAIL evidence and a non-zero command result —
+    // the previous implementation finalized PASS unconditionally here, so a
+    // failed repeatability comparison still saved a PASS record.
     const failed = checkResults.filter((r) => !r.ok);
     if (store) {
-      // PASS is finalized ONLY after every mandatory phase completed and no
-      // recorded check failed. An interrupted run stays RUNNING (never PASS).
-      store.markStage('finalization');
-      store.finalizePass({ target, checks: getCheckResults() });
-      console.log(`Evidence: ${store.runDir}${path.sep}evidence.json`);
+      if (failed.length === 0) {
+        // PASS is finalized ONLY after every mandatory phase completed and no
+        // recorded check failed. An interrupted run stays RUNNING (never PASS).
+        store.markStage('finalization');
+        store.finalizePass({ target, checks: getCheckResults() });
+        console.log(`Evidence: ${store.runDir}${path.sep}evidence.json`);
+      } else {
+        // Every failed check at this point is a repeatability comparison: any
+        // pre-repeatability failure throws VerificationGateError inside the
+        // core scenario before this point. A failed repeatability stage is
+        // NEVER marked successful merely because its function returned.
+        store.finalizeFail({
+          target,
+          errorName: 'FailedRecordedChecks',
+          reason: `${failed.length} recorded verification check(s) failed after the verification gate: ${failed.map((r) => r.label).join('; ')}`,
+          checks: getCheckResults(),
+        });
+        console.log(`Evidence: ${store.runDir}${path.sep}evidence.json`);
+      }
     }
     // Explicit success contract for the CLI dispatcher: only an explicit true
     // counts as success (isFailure predicate).
     return failed.length === 0;
   } catch (err) {
     if (store) {
-      // Sanitized FAIL record; redaction is applied inside the store. A
-      // failure to persist FAIL evidence must never mask the primary error.
+      // Sanitized FAIL record; redaction is applied inside the store. The
+      // collected verification checks are preserved (R2B-R1-01). A failure to
+      // persist FAIL evidence must never mask the primary error.
       try {
         store.finalizeFail({
           target,
           errorName: err && err.name ? String(err.name) : typeof err,
           reason: describeThrown(err),
+          checks: getCheckResults(),
         });
       } catch {
         // Intentionally ignored — the primary failure is re-thrown below.

@@ -636,3 +636,49 @@ Codex independently reviewed and APPROVED WP2B-1-R2A (`5d7b285`). R2B corrects t
 ### Status
 
 WP2B-1-R2B **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.
+
+---
+
+## Stage 2A.1B-WP2B-1-R2B-R1 — Evidence finalization and serialization integrity
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `04ff958`
+**Scope:** Four independently reviewed defects (R2B-R1-01…R2B-R1-04) in the mock-only isolated upgrade verification tooling (`tools/migration-recovery/`). **MOCK-ONLY: no live PostgreSQL connections of any kind; no Docker commands; no production evidence generated; preserved evidence untouched.** WP2B-2 remains pending separate authorization.
+
+### Independent-review context
+
+Codex independently reviewed `04ff958` and **partially accepted** WP2B-1-R2B: the core evidence architecture, timestamp coverage (all 17 columns) and the encoded-password correction were accepted. Codex confirmed 140/140 regression tests, synthetic encoded+decoded credential redaction in both production dispatchers, 71 application columns / 39 synthetic records in successful upgrade evidence, and that earlier mandatory verification failures prevent repeatability and produce FAIL evidence. Those results are preserved. Four new defects were independently reproduced or identified through direct inspection; all were corrected here.
+
+### Findings and baseline reproductions (recorded BEFORE corrections; attempt 1 each)
+
+- **R2B-R1-01 — incorrect successful evidence.** `scenarioUpgradeAll()` computed failed checks but called `finalizePass()` unconditionally, so a saved PASS did not require zero failed checks. Baseline reproductions (new tests T1–T5 against the pre-correction code):
+  - Threshold mutation during the third migration invocation → exit 1 but **saved evidence PASS** (T1 baseline: `actual: 'PASS', expected: 'FAIL'`).
+  - Migration-history mutation during the third invocation → the baseline T2 (hash-only mutation) exited 0 and exposed a library fact: the installed Drizzle migrator (`drizzle-orm/pg-core/dialect.js`) decides pending migrations **solely by `created_at` ordering** (`order by created_at desc limit 1`; `Number(lastDbMigration.created_at) < migration.folderMillis`) and never compares hashes, so a hash-only mutation is a no-op for the migrator. The corrected reproduction mutates the recorded hash AND `created_at`; the defect mechanism (unconditional `finalizePass`) is identical to T1.
+  - Invalid threshold immediately after 0001 → gate failure, exit 1, exactly two migration invocations; baseline FAIL evidence discarded the available failed checks (`finalizeFail` set `checks: null`; T3 baseline: `the failed checks are preserved in FAIL evidence — actual: false`).
+  - No defensive finalizer invariant existed (T4 baseline: `Missing expected exception ... /invariant/`).
+- **R2B-R1-02 — unsafe structured serialization.** `serializePayload()` applied `redactSensitive()` to the already-`JSON.stringify`'d document. Baseline: a single-character numeric secret produced **unparseable evidence** (S1 baseline: `SyntaxError ... "ements": [REDACTED-S"... is not valid JSON`; S4 baseline: `Expected ',' or '}' ... position 2261`) because unrestricted replacement corrupted numeric JSON tokens; a quotation-mark secret **survived JSON.parse()** (S2 baseline: `the quotation-mark secret is absent after JSON.parse() — actual: false`) because JSON escaping changed its textual form before redaction.
+- **R2B-R1-03 — fragile regression invariant.** The suite asserted the ABSENCE of `tools/migration-recovery/evidence-wp2b/`; that assertion would fail after the first authorized live run creates legitimate production evidence.
+- **R2B-R1-04 — target-protection overwrite.** The command wrote the fixed legacy path `evidence/wp2b-target-protection.json` (preserved, untracked); a future production execution would overwrite it. Baseline (new preservation test against the pre-correction code): the sentinel file was overwritten with fresh generated content.
+
+### Corrective changes
+
+- **R2B-R1-01**: `scenarioUpgradeAll()` now makes ONE consistent success/failure decision — `finalizePass` only when zero recorded checks failed; ANY failed check produces `finalizeFail` evidence (failure location `repeatability`, collected checks preserved) and a non-zero command result. `finalizePass` carries a defensive fail-closed invariant (refuses to persist PASS when supplied checks contain failures or planned stages remain unreached; the run stays RUNNING on disk). `finalizeFail` accepts and preserves collected checks; the thrown-error path preserves them too. Migration execution is never retried; an incomplete run never becomes PASS. Existing E2/E3 tests received the minimal necessary update (mark the planned stage before a direct `finalizePass`).
+- **R2B-R1-02**: redaction moved to the recorded-VALUE boundary — new `sanitizeEvidenceValue()` deep-walks recorded data applying `redactSensitive()` to STRING VALUES ONLY; `serializePayload()` is now pure structural serialization. Numeric/boolean/null types, object keys, and the store's structural fields (runId, status, timestamps, stage plan) are preserved exactly; registered secrets can never survive into recorded string data. No credential rejection, no silent ignoring of registered secrets, no generalized redaction framework.
+- **R2B-R1-03**: the suite invariant is now NON-MODIFICATION — recursive before/after snapshots (including nested run directories) of both production evidence locations, valid whether the root is absent (`null` sentinel) or legitimately populated. The snapshot helper itself is tested against an isolated temp directory with synthetic pre-existing evidence (detects modification, deletion and absence). Production evidence access remains read-only.
+- **R2B-R1-04**: `scenarioUpgradeTargetProtection()` is configuration-validation-only — console reporting, zero filesystem mutation (the `writeEvidence` writer was removed from the upgrade runner); the 19-check rejection/positive-control matrix is unchanged. README live-run procedure corrected: command ordering (target-protection → preflight → all), filtered Docker inspection commands that never dump the credential-bearing `Config.Env`, both credential environment settings, populated targets never reset, no routine `down -v` (destructive removal requires separate explicit product-owner approval), live evidence preserved for independent review.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **151/151 PASS, exit 0** (140 preserved + 11 new in `tests/r2b-hardening.test.mjs`: T1–T5 successful-evidence decisions, S1–S4 serialization boundary, snapshot non-modification, target-protection preservation).
+- `node --check` clean on all touched modules; baseline failure reproductions recorded above BEFORE corrections (attempt 1 each — no repeated unobserved mutations).
+- Mock-only invariants verified after the run: `evidence-wp2b/` NOT created (`Test-Path` → False); preserved `evidence/` still exactly 4 files with unchanged timestamps; no Docker, container, network, database or volume interaction; all temporary evidence roots cleaned up by the tests.
+
+### Limitations / remaining
+
+- Mock-only: corrections are verified against the production code paths with the mocked client; real PostgreSQL 16 behavior and genuine live evidence generation remain for the authorized WP2B-2 run.
+- The installed Drizzle migrator's `created_at`-only pending detection is an observation about the installed library (recorded for WP2B-2 interpretation); no dependency change was made.
+- `.gitignore` rule for `tools/migration-recovery/evidence-wp2b/` remains deferred (outside this assignment's permitted scope).
+- WP2B-1-R2B-R1 is **not** independently approved; this record documents self-verification only.
+
+### Status
+
+WP2B-1-R2B-R1 **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.
