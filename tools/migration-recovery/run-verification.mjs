@@ -137,14 +137,9 @@ function requireTargetUrl() {
   return validateMigrationTestTarget(process.env.HEARTH_MIGRATION_TEST_URL);
 }
 
-async function withPool(fn) {
+async function withPool(fn, poolFactory = seams.poolFactory) {
   const target = requireTargetUrl(); // fail closed on invalid/missing config
-  const pool = new pg.Pool({
-    connectionString: target.url,
-    max: 3,
-    connectionTimeoutMillis: 5000,
-    statement_timeout: 60000,
-  });
+  const pool = poolFactory(target);
   try {
     return await fn(pool);
   } finally {
@@ -159,6 +154,61 @@ export function createMigrationPool(target) {
     connectionTimeoutMillis: 5000,
     statement_timeout: 60000,
   });
+}
+
+// ---------------------------------------------------------------------------
+// Injectable seams (Stage 2A.1B-WP2A-R3)
+//
+// These exist ONLY so the regression suite can exercise the REAL production
+// command dispatch, result handling, connection management and scenario
+// implementations without a live database or evidence writes. Defaults are
+// the production behaviour; resetSeams() restores them.
+// ---------------------------------------------------------------------------
+
+const seams = {
+  poolFactory: createMigrationPool,
+  evidenceDir: EVIDENCE_DIR,
+};
+
+/** Override production seams (regression tests only). */
+export function configureSeams(overrides) {
+  Object.assign(seams, overrides);
+}
+
+/** Restore production seam defaults. */
+export function resetSeams() {
+  seams.poolFactory = createMigrationPool;
+  seams.evidenceDir = EVIDENCE_DIR;
+}
+
+/**
+ * Success contract (standalone and combined execution):
+ *   - success:  a step returns undefined or true
+ *   - failure:  a step returns explicit false, throws/rejects ANY value,
+ *               or records failed verification checks
+ * isFailure() is the single production predicate used by both executeCommand
+ * (standalone dispatch) and runCombined; the entry point directly uses it.
+ */
+export function isFailure(result) {
+  return result === false;
+}
+
+/** Safe description of a thrown/rejected value (Stage 2A.1B-WP2A-R3-02). */
+function describeThrown(value) {
+  if (value instanceof Error) return value.message;
+  try {
+    return String(value);
+  } catch {
+    return '<unstringifiable thrown value>';
+  }
+}
+
+/** Evidence writer honouring the injectable seam (null directory suppresses). */
+function writeEvidence(filename, payload) {
+  const dir = seams.evidenceDir;
+  if (!dir) return; // suppressed (regression tests must never write evidence)
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, filename), JSON.stringify(payload, null, 2));
 }
 
 /**
@@ -176,7 +226,7 @@ export function createMigrationPool(target) {
  * createMigrationPool (real pg.Pool). No connection is made by this module
  * when tests supply a fake pool factory.
  */
-export async function withClient(fn, poolFactory = createMigrationPool) {
+export async function withClient(fn, poolFactory = seams.poolFactory) {
   const target = requireTargetUrl(); // fail closed on invalid/missing config
   const pool = poolFactory(target);
   let client = null;
@@ -411,11 +461,10 @@ function scenarioD() {
   check('Scenario D: authorized target validates', positiveOk, positiveDetail);
   results.push({ label: 'authorized target validates', ok: positiveOk });
 
-  fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-  fs.writeFileSync(
-    path.join(EVIDENCE_DIR, 'wp2a-scenario-d-target-protection.json'),
-    JSON.stringify({ generatedAt: new Date().toISOString(), results }, null, 2),
-  );
+  writeEvidence('wp2a-scenario-d-target-protection.json', {
+    generatedAt: new Date().toISOString(),
+    results,
+  });
   return results.every((r) => r.ok);
 }
 
@@ -533,12 +582,13 @@ async function scenarioA() {
       client,
       migrateFn: (db, config) => migrate(db, config),
     });
-    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-    fs.writeFileSync(
-      path.join(EVIDENCE_DIR, 'wp2a-scenario-a-fresh-install.json'),
-      JSON.stringify({ generatedAt: new Date().toISOString(), snapshot: snap }, null, 2),
-    );
-    console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+    writeEvidence('wp2a-scenario-a-fresh-install.json', {
+      generatedAt: new Date().toISOString(),
+      snapshot: snap,
+    });
+    if (seams.evidenceDir) {
+      console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+    }
   });
 }
 
@@ -591,16 +641,14 @@ async function scenarioC() {
       client,
       migrateFn: (db, config) => migrate(db, config),
     });
-    fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-    fs.writeFileSync(
-      path.join(EVIDENCE_DIR, 'wp2a-scenario-c-repeat.json'),
-      JSON.stringify({
-        generatedAt: new Date().toISOString(),
-        before, after,
-        identical: JSON.stringify(before) === JSON.stringify(after),
-      }, null, 2),
-    );
-    console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-c-repeat.json');
+    writeEvidence('wp2a-scenario-c-repeat.json', {
+      generatedAt: new Date().toISOString(),
+      before, after,
+      identical: JSON.stringify(before) === JSON.stringify(after),
+    });
+    if (seams.evidenceDir) {
+      console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-c-repeat.json');
+    }
   });
 }
 
@@ -610,60 +658,78 @@ async function scenarioC() {
 
 /**
  * Combined execution orchestrator: runs each step in order and STOPS
- * immediately when a step throws (mandatory precondition), returns or
- * resolves to explicit false, or records failed verification checks.
- * Successful steps returning undefined remain fully supported.
+ * immediately when a step throws or rejects ANY value (Stage 2A.1B-WP2A-R3-02:
+ * exception occurrence is tracked independently of the exception value's
+ * truthiness — null, undefined, false, 0 and '' all stop execution), when a
+ * step returns or resolves to explicit false, or when failed verification
+ * checks were recorded. Successful steps returning undefined remain fully
+ * supported.
  */
 export async function runCombined(steps) {
   for (const [label, fn] of steps) {
     console.log(`=== ${label} ===`);
     const before = checkResults.length;
-    let threw = null;
+    let threw = false;
+    let thrown;
     let returned;
     try {
       returned = await fn();
     } catch (err) {
-      threw = err;
+      threw = true;
+      thrown = err;
     }
     const failedHere = checkResults.slice(before).filter((r) => !r.ok).length;
     if (threw) {
-      console.error(`FAIL-CLOSE in "${label}": ${threw?.message ?? threw}`);
+      console.error(`FAIL-CLOSE in "${label}": ${describeThrown(thrown)}`);
     }
-    if (returned === false && !threw) {
+    if (!threw && isFailure(returned)) {
       console.error(`FAIL-CLOSE in "${label}": scenario returned explicit false`);
     }
-    if (threw || returned === false || failedHere > 0) {
+    if (threw || isFailure(returned) || failedHere > 0) {
+      console.error(`Combined execution stopped after "${label}".`);
       return false;
     }
   }
   return true;
 }
 
-async function main() {
-  const command = process.argv[2] ?? 'all';
+/**
+ * Real CLI command dispatch (Stage 2A.1B-WP2A-R3-01).
+ *
+ * Returns the process exit status instead of calling process.exit directly:
+ *   0 — success; 1 — failure (throw/reject, explicit false, or failed
+ *   recorded checks); 2 — invalid command.
+ * main() is the only production caller; regression tests call executeCommand
+ * directly with injected seams, so the tested path IS the shipped path.
+ *
+ * Success contract: standalone scenarios succeed by returning undefined or
+ * true (see isFailure); only an explicit false fails them.
+ */
+export async function executeCommand(command = 'all') {
   let ok = true;
   try {
     switch (command) {
-      case 'target-protection': ok = scenarioD(); break;
+      case 'target-protection': ok = !isFailure(scenarioD()); break;
       case 'preflight':
         await withPool((pool) => preflight(pool));
         break;
-      case 'migrate': ok = await scenarioA(); break;
+      case 'migrate': ok = !isFailure(await scenarioA()); break;
       case 'assert-fresh':
         // Read-only: run the Scenario A catalog assertions against the current
         // database state without executing any migration.
         await withPool(async (pool) => {
           const snap = await snapshot(pool);
           assertFreshInstall(snap);
-          fs.mkdirSync(EVIDENCE_DIR, { recursive: true });
-          fs.writeFileSync(
-            path.join(EVIDENCE_DIR, 'wp2a-scenario-a-fresh-install.json'),
-            JSON.stringify({ generatedAt: new Date().toISOString(), snapshot: snap }, null, 2),
-          );
-          console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+          writeEvidence('wp2a-scenario-a-fresh-install.json', {
+            generatedAt: new Date().toISOString(),
+            snapshot: snap,
+          });
+          if (seams.evidenceDir) {
+            console.log('Evidence: tools/migration-recovery/evidence/wp2a-scenario-a-fresh-install.json');
+          }
         });
         break;
-      case 'repeat': ok = await scenarioC(); break;
+      case 'repeat': ok = !isFailure(await scenarioC()); break;
       case 'inspect':
         await withPool(async (pool) => {
           const snap = await snapshot(pool);
@@ -679,19 +745,25 @@ async function main() {
         break;
       default:
         console.error(`Unknown subcommand: ${command}`);
-        process.exit(2);
+        return 2;
     }
   } catch (err) {
-    console.error(`FAIL-CLOSE: ${err?.message ?? err}`);
+    console.error(`FAIL-CLOSE: ${describeThrown(err)}`);
     ok = false;
   }
   const failed = checkResults.filter((r) => !r.ok);
   console.log(`\nChecks: ${checkResults.length - failed.length} passed, ${failed.length} failed.`);
   if (!ok || failed.length > 0) {
     console.error('RESULT: FAIL');
-    process.exit(1);
+    return 1;
   }
   console.log('RESULT: PASS');
+  return 0;
+}
+
+async function main() {
+  const exitCode = await executeCommand(process.argv[2] ?? 'all');
+  if (exitCode !== 0) process.exit(exitCode);
 }
 
 // Only run the CLI when this module is the entry point; regression tests import

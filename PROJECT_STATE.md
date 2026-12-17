@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2A-R2 — verification runner physical-connection + combined-failure corrections (complete; pending independent review). WP2A migration results accepted by independent review.
+- **Current ticket:** Stage 2A.1B-WP2A-R3 — verification CLI exit status + falsy rejection handling (complete; pending independent review). WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review.
 - **Last updated:** 2026-12-16
 
 ## Work Log
@@ -17,7 +17,8 @@
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
 | 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
-| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete, pending independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
+| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
+| 2026-12-16 | Stage 2A.1B-WP2A-R3 | **Complete, pending independent review** | CLI exit-status correction (R3-01) + falsy thrown/rejected handling (R3-02); `executeCommand` dispatch extraction; 45 mocked regression tests — all pass; mock-only, no database contacted |
 
 ## Policy Updates
 
@@ -120,7 +121,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP2A VERIFIED — PENDING INDEPENDENT REVIEW**. Isolated database verification executed against the authorized disposable target only (`hearth-migration-test`, 127.0.0.1:5434, `hearth_migration_test`): Scenario D (target protection, config-validation rejections) 14/14 PASS; Scenario A (fresh installation via installed Drizzle migrator) 24/24 PASS; Scenario C (repeatability, second run) 8/8 PASS. WP2B (upgrade with existing household data) and remaining scenarios remain pending authorized assignment. Earlier handoff below retains original attempt history.
+- **Stage 2A.1B:** **WP2A RESULTS ACCEPTED BY INDEPENDENT REVIEW; R3 CORRECTIONS PENDING REVIEW.** Isolated database verification executed against the authorized disposable target only (`hearth-migration-test`, 127.0.0.1:5434, `hearth_migration_test`): Scenario D (target protection, config-validation rejections) 14/14 PASS; Scenario A (fresh installation via installed Drizzle migrator) 24/24 PASS; Scenario C (repeatability, second run) 8/8 PASS. Independent review of `8dc5663` accepted the WP2A migration results and the R2 dedicated-client/explicit-false corrections, and identified two newly reproduced defects (R3-01 CLI exit status, R3-02 falsy rejection handling) corrected in this session. WP2B (upgrade with existing household data) and remaining scenarios remain pending authorized assignment. Earlier handoff below retains original attempt history.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -456,4 +457,53 @@ A CLI sanity check (`target-protection`, config-validation only) regenerated the
 
 ### Status
 
-WP2A-R2 **complete, pending independent review**. WP2B remains pending authorized assignment.
+WP2A-R2 **complete, accepted by independent review** (review of `8dc5663` also accepted the WP2A migration results). WP2B remains pending authorized assignment.
+
+---
+
+## Stage 2A.1B-WP2A-R3 — CLI Exit Status + Falsy Rejection Handling
+
+**Date:** 2026-12-16 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `8dc5663`
+**Scope:** Two defects independently reproduced by Codex review of `8dc5663`. **MOCK-ONLY assignment: no live database connections of any kind; no Docker commands; no real migrations; no evidence files regenerated or modified; target guard untouched.**
+
+### Independent review outcome for base commit
+
+- Codex executed the existing 23 regression tests: all passed.
+- The R2 dedicated physical-client checkout and explicit-false handling were **accepted**.
+- Previously accepted WP2A migration results (Scenarios D/A/C) **remain accepted**.
+- Two newly identified defects were independently reproduced and required correction (below). Prior attempt history is preserved unchanged.
+
+### R3-01 — standalone command success incorrectly reported failure
+
+- **Reproduction (Codex, with mocked PostgreSQL access and suppressed evidence):** `node run-verification.mjs migrate` → "29 checks passed, 0 failed. RESULT: FAIL", exit 1; `repeat` → "14 checks passed, 0 failed. RESULT: FAIL", exit 1.
+- **Baseline observed locally:** the new dispatch tests could not load against the unfixed runner (`does not provide an export named 'configureSeams'`), confirming no testable dispatch boundary existed; the defect is visible in the pre-fix source (`ok = await scenarioA()` while the scenario resolves to `undefined` on success, then a falsy final decision).
+- **Root cause:** standalone dispatch assigned the scenario's *return value* (`undefined` on success) to `ok`; the final decision treats falsy as failure.
+- **Correction:** command dispatch extracted to exported `executeCommand(command)` returning the process exit status (0 success / 1 failure / 2 invalid command); `main()` is now a thin wrapper that exits with that status. A single explicit success contract (`isFailure()`: only an explicit `false` return is a failure; `undefined`/`true` succeed) is used by both standalone dispatch and `runCombined`. Non-zero behavior preserved for explicit false, failed recorded checks, throws/rejects, mandatory precondition failures and invalid commands.
+
+### R3-02 — combined execution did not stop on falsy thrown/rejected values
+
+- **Reproduction (Codex):** `runCombined([['reject', () => Promise.reject(null)], ['later', () => {}]])` executed `later` and returned `true`.
+- **Baseline observed locally:** 10 new tests (rejected and thrown × null/undefined/false/0/'') failed against the unfixed runner with `true !== false`.
+- **Root cause:** `runCombined` stored the caught value and tested its truthiness (`let threw = null; ... if (threw)`), so falsy thrown/rejected values were indistinguishable from "no exception".
+- **Correction:** exception occurrence is now tracked with a sentinel boolean independent of the value; any thrown/rejected value (Error, null, undefined, false, 0, '') stops combined execution immediately. Error reporting uses a safe `describeThrown()` that exposes messages, not credentials.
+
+### Testability seams (minimal, production-default preserving)
+
+- `configureSeams()`/`resetSeams()` inject the pool factory and evidence directory; defaults are the production behaviour (`createMigrationPool`, `tools/migration-recovery/evidence/`).
+- New focused suite `tools/migration-recovery/tests/cli-dispatch.test.mjs` exercises the **actual** `executeCommand` dispatch, result handling, `withClient`/`withPool` connection management and scenario implementations, including **real installed Drizzle `migrate()`** (drizzle-orm 0.45.4) executing against a stateful mocked client. Evidence writes are suppressed (null seam), so no evidence file is created or modified.
+- Mock defect found and fixed during this assignment (test-side only): Drizzle's `readMigrationFiles` splits SQL on `--> statement-breakpoint`, so every statement after the first carries leading whitespace — the mock now trims query text before pattern matching (real PostgreSQL ignores it). The mock's `pool.query` delegates to the mock client because read-only subcommands (`preflight`, `inspect`, `assert-fresh`) legitimately dispatch pool-level queries through `withPool` (pre-existing R2 architecture; client pinning for those subcommands remains a possible follow-up, out of scope).
+
+### Regression results
+
+- `node --test tools/migration-recovery/tests/` — **45/45 PASS, exit 0** (37 in `run-verification.test.mjs`, 8 in `cli-dispatch.test.mjs`).
+- New coverage: standalone migrate/repeat success → PASS + exit 0 (real Drizzle migration executed against the mock; history hashes recorded in journal order); explicit-false contract; failed recorded checks → exit 1; thrown/rejected and mandatory-precondition failures → exit 1; invalid command → exit 2; parameterized falsy thrown/rejected stop (null, undefined, false, 0, ''); exact `db.$client` identity for scenarios A and C; client release + pool shutdown ordering after a migration-execution exception; pool shutdown on failed checkout without releasing an unacquired client; combined `all` end-to-end through real dispatch.
+- Non-mutating checks: `node --check` clean on runner and test files; `git diff --check` reports only the pre-existing `AGENTS.md` EOF blank line (pre-existing working-tree change, untouched by this assignment).
+
+### Limitations (mock-only verification)
+
+- No live database was contacted; no Docker command was run; no real migration executed; no evidence file regenerated. Dedicated-client behaviour against a real PostgreSQL 16 target remains to be exercised in the authorized WP2B assignment.
+- R3 is **not** independently approved; this record documents self-verification only.
+
+### Status
+
+WP2A-R3 **complete, pending independent review**. WP2B remains pending separate authorization.

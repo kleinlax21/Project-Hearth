@@ -431,7 +431,7 @@ test('same checked-out client performs identity checks, preconditions and migrat
 test('migration execution does not receive the pool', async () => {
   clearCheckResults();
   let applied = false;
-  const { pool, order } = connectionHarness(
+  const { pool, client, order } = connectionHarness(
     happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
   );
   let receivedDb;
@@ -445,6 +445,9 @@ test('migration execution does not receive the pool', async () => {
   assert.ok(receivedDb, 'migration execution must receive a database instance');
   assert.notEqual(receivedDb, pool, 'migration execution must not receive the pool');
   assert.equal(typeof receivedDb.select, 'function', 'migration execution receives the client-bound drizzle instance');
+  assert.equal(receivedDb.$client, client,
+    'the underlying Drizzle client ($client) must be exactly the checked-out physical client');
+  assert.notEqual(receivedDb.$client, pool, 'the underlying Drizzle client must not be the pool');
   assert.ok(!order.includes('pool-query'), 'pool.query must never be used');
 });
 
@@ -529,4 +532,135 @@ test('successful undefined returns remain supported', async () => {
   ]);
   assert.equal(result, true);
   assert.deepEqual(calls, ['undefined-async', 'undefined-sync']);
+});
+
+// ---------------------------------------------------------------------------
+// R3-02 — combined execution stops on ANY thrown/rejected value, regardless
+// of the exception value's truthiness (null, undefined, false, 0, '')
+// ---------------------------------------------------------------------------
+
+const FALSY_THROWN = [
+  ['null', null],
+  ['undefined', undefined],
+  ['false', false],
+  ['zero', 0],
+  ['empty string', ''],
+];
+
+for (const [label, value] of FALSY_THROWN) {
+  test(`combined execution stops after a rejected ${label}`, async () => {
+    clearCheckResults();
+    const calls = [];
+    const result = await runCombined([
+      ['reject-falsy', () => Promise.reject(value)],
+      ['later', () => { calls.push('later'); }],
+    ]);
+    assert.equal(result, false);
+    assert.deepEqual(calls, [], `later steps must not run after a rejected ${label}`);
+  });
+
+  test(`combined execution stops after a thrown ${label}`, async () => {
+    clearCheckResults();
+    const calls = [];
+    const result = await runCombined([
+      ['throw-falsy', () => { throw value; }],
+      ['later', () => { calls.push('later'); }],
+    ]);
+    assert.equal(result, false);
+    assert.deepEqual(calls, [], `later steps must not run after a thrown ${label}`);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// R3 — exact underlying Drizzle client identity (db.$client) for scenarios A
+// and C: the Drizzle instance handed to migration execution must wrap exactly
+// the physical client returned from the injected pool's connect().
+// ---------------------------------------------------------------------------
+
+test('scenario A migration execution receives the exact checked-out physical client', async () => {
+  clearCheckResults();
+  let applied = false;
+  const { pool, client } = connectionHarness(
+    happyMatchers({ tables: () => (applied ? EXPECTED_TABLES : []) }),
+  );
+  let receivedDb;
+  await withClient(
+    (c) => coreScenarioA({
+      client: c,
+      migrateFn: (db) => { receivedDb = db; applied = true; },
+    }),
+    () => pool,
+  );
+  assert.ok(receivedDb, 'migration execution must receive a database instance');
+  assert.equal(receivedDb.$client, client,
+    'the underlying Drizzle client must be exactly the checked-out physical client');
+  assert.notEqual(receivedDb.$client, pool,
+    'the underlying Drizzle client must not be the pool');
+});
+
+test('scenario C migration execution receives the exact checked-out physical client', async () => {
+  clearCheckResults();
+  const { pool, client } = connectionHarness(happyMatchers({ history: happyHistoryRows() }));
+  let receivedDb;
+  await withClient(
+    (c) => coreScenarioC({
+      client: c,
+      migrateFn: (db) => { receivedDb = db; },
+    }),
+    () => pool,
+  );
+  assert.ok(receivedDb, 'migration execution must receive a database instance');
+  assert.equal(receivedDb.$client, client,
+    'the underlying Drizzle client must be exactly the checked-out physical client');
+  assert.notEqual(receivedDb.$client, pool,
+    'the underlying Drizzle client must not be the pool');
+});
+
+// ---------------------------------------------------------------------------
+// R3 — connection lifecycle failure paths
+// ---------------------------------------------------------------------------
+
+test('client release and pool shutdown follow an exception during migration execution', async () => {
+  clearCheckResults();
+  const { pool, order } = connectionHarness(happyMatchers({ tables: () => [] }));
+  await assert.rejects(
+    () => withClient(
+      (client) => coreScenarioA({
+        client,
+        migrateFn: () => { throw new Error('migration execution failed'); },
+      }),
+      () => pool,
+    ),
+    /migration execution failed/,
+  );
+  assert.equal(order.filter((e) => e === 'client-release').length, 1,
+    'client released exactly once after a migration-execution exception');
+  assert.equal(order.filter((e) => e === 'end').length, 1,
+    'pool shut down exactly once after a migration-execution exception');
+  assert.ok(order.indexOf('client-release') < order.indexOf('end'),
+    'pool shutdown must follow client release');
+});
+
+test('pool shutdown when client checkout fails, without releasing an unacquired client', async () => {
+  clearCheckResults();
+  const order = [];
+  const pool = {
+    async connect() {
+      order.push('connect-attempt');
+      throw new Error('checkout failed');
+    },
+    async end() {
+      order.push('end');
+    },
+    async query() {
+      order.push('pool-query');
+      throw new Error('pool.query must not be used');
+    },
+  };
+  await assert.rejects(
+    () => withClient(() => { order.push('fn-must-not-run'); }, () => pool),
+    /checkout failed/,
+  );
+  assert.deepEqual(order, ['connect-attempt', 'end'],
+    'a failed checkout must still shut the pool down and never release');
 });

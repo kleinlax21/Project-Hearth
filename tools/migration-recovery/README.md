@@ -77,7 +77,7 @@ application migrations and have not been executed against any database.
 
 # Stage 2A.1B-WP2A — Isolated Database Verification (Fresh Install + Repeatability)
 
-**Date:** 2026-12-16 · **Status:** WP2A **verified, pending independent review**
+**Date:** 2026-12-16 · **Status:** WP2A **verified — results accepted by independent review** (review of `8dc5663`)
 Scenarios executed: D (target protection), A (fresh installation), C (repeatability).
 Scenarios B (upgrade with existing data) and E remain for authorized assignments.
 
@@ -188,3 +188,65 @@ node --test tools/migration-recovery/tests/
 existing tables/history blocking fresh installation, missing/incorrect/
 misordered repeatability history, combined-execution stop-after-failure, and
 successful valid preconditions allowing migration execution exactly once.
+
+> **Correction (R2/R3, current status):** the bullet above describing
+> identity/precondition verification on the "same pool" was accurate for R1
+> only. R2 superseded the shared-pool arrangement: mutating scenarios now pin
+> identity checks, mandatory preconditions, migration execution and catalog
+> inspection to ONE dedicated physical client (`withClient` → `pool.connect()`),
+> released in `finally` with the pool ended after release on all paths. The
+> current regression suite is **45/45 PASS** (37 + 8 dispatch tests), not 15.
+
+## Stage 2A.1B-WP2A-R2 — Dedicated physical client checkout (accepted)
+
+Independent review of `8dc5663` executed the then-current 23 regression tests
+(all passed) and **accepted** the R2 dedicated physical-client checkout and
+explicit-false handling, as well as the previously accepted WP2A migration
+results (Scenarios D/A/C). Read-only subcommands (`preflight`,
+`assert-fresh`, `inspect`) still use `withPool` (pool-level dispatch); client
+pinning for those remains a possible follow-up and was out of R3 scope.
+
+## Stage 2A.1B-WP2A-R3 — CLI exit status + falsy rejection handling
+
+Independent review identified two newly reproduced defects, corrected here:
+
+- **R3-01 — standalone success reported failure.** Standalone dispatch assigned
+  the scenario return value (`undefined` on success) to `ok`, so successful
+  `migrate`/`repeat` runs printed RESULT: FAIL and exited 1. Dispatch is now
+  extracted to exported `executeCommand(command)` (the real entry point uses
+  its returned exit status: 0 success / 1 failure / 2 invalid command) with a
+  single explicit success contract via exported `isFailure()` — only an explicit
+  `false` return is a failure; `undefined`/`true` succeed. Non-zero behavior is
+  preserved for explicit false, failed recorded checks, throws/rejects,
+  mandatory precondition failures and invalid commands.
+- **R3-02 — falsy thrown/rejected values did not stop combined execution.**
+  `runCombined` tested the caught value's truthiness, so rejecting/throwing
+  `null`, `undefined`, `false`, `0` or `''` was treated as success. Exception
+  occurrence is now tracked with a sentinel boolean independent of the value;
+  any thrown/rejected value stops combined execution immediately.
+
+**Testability seams:** `configureSeams()`/`resetSeams()` inject the pool factory
+and evidence directory (defaults are production behaviour). The new focused
+suite `tests/cli-dispatch.test.mjs` exercises the REAL `executeCommand`
+dispatch, result handling, connection management and scenario implementations,
+including real installed Drizzle `migrate()` (drizzle-orm 0.45.4) executing
+against a stateful mocked client; exact `db.$client` identity is asserted for
+both scenarios A and C, and evidence writes are suppressed in tests.
+
+**Regression command and result (mock-only):**
+
+```powershell
+node --test tools/migration-recovery/tests/
+```
+
+45/45 tests pass (exit 0): the 23 R1/R2 tests (all preserved), 14 added in
+`run-verification.test.mjs` (parameterized falsy thrown/rejected stop, exact
+`$client` identity for A and C, release/shutdown ordering after a migration
+exception, pool shutdown on failed checkout) and 8 added in
+`cli-dispatch.test.mjs` (standalone migrate/repeat success → PASS + exit 0,
+explicit-false contract, failed-checks failure, throw/reject failures, invalid
+command → 2, preflight fail-closed, combined `all` end-to-end).
+
+**Limitations:** mock-only assignment — no live database, no Docker commands,
+no real migrations, no evidence writes. R3 is not independently approved. WP2B
+remains pending separate authorization.
