@@ -27,6 +27,7 @@ import pg from 'pg';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { validateMigrationTestTarget, describeTarget } from './target-guard.mjs';
+import { describeThrown, registerPasswordFromUrl } from './safe-report.mjs';
 
 const HERE = path.dirname(url.fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.join(HERE, 'migrations');
@@ -134,7 +135,12 @@ function fileSha256(tag) {
 }
 
 function requireTargetUrl() {
-  return validateMigrationTestTarget(process.env.HEARTH_MIGRATION_TEST_URL);
+  const candidate = process.env.HEARTH_MIGRATION_TEST_URL;
+  const validated = validateMigrationTestTarget(candidate);
+  // Stage 2A.1B-WP2B-1 (independent review finding): register the supplied
+  // password for safe redaction so it can never appear in reported errors.
+  registerPasswordFromUrl(candidate);
+  return validated;
 }
 
 async function withPool(fn, poolFactory = seams.poolFactory) {
@@ -193,15 +199,16 @@ export function isFailure(result) {
   return result === false;
 }
 
-/** Safe description of a thrown/rejected value (Stage 2A.1B-WP2A-R3-02). */
-function describeThrown(value) {
-  if (value instanceof Error) return value.message;
-  try {
-    return String(value);
-  } catch {
-    return '<unstringifiable thrown value>';
-  }
-}
+/**
+ * Safe description of a thrown/rejected value.
+ *
+ * Stage 2A.1B-WP2B-1 (independent review finding): the previous local
+ * implementation forwarded error.message without redaction; a synthetic
+ * connection error containing a simulated PostgreSQL URL exposed its synthetic
+ * password in output. Reporting now delegates to safe-report.mjs, which
+ * redacts credential-bearing URLs and registered secret values.
+ */
+// describeThrown is imported from safe-report.mjs (see imports above).
 
 /** Evidence writer honouring the injectable seam (null directory suppresses). */
 function writeEvidence(filename, payload) {
@@ -615,7 +622,7 @@ export async function coreScenarioC({ client, migrateFn }) {
     secondRunError = err;
   }
   check('Scenario C: second migrate() run completes without errors',
-    secondRunError === null, secondRunError ? String(secondRunError.message) : '');
+    secondRunError === null, secondRunError ? describeThrown(secondRunError) : '');
 
   const after = await snapshot(client);
   check('Scenario C: migration history unchanged',

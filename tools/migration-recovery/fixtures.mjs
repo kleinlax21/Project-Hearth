@@ -1,0 +1,361 @@
+/**
+ * Stage 2A.1B-WP2B-1 — Deterministic synthetic household fixtures.
+ *
+ * Clearly synthetic, fixed UUIDs and timestamps. Data matches the ACTUAL
+ * preserved Stage 1 baseline schema (tools/migration-recovery/migrations/
+ * 0000_mean_spectrum.sql): task_occurrences has NO household_id column at
+ * this stage (it is added nullable by candidate 0001), recurring_tasks has
+ * only baseline columns, stock_balances has no threshold column yet.
+ *
+ * Two independent households with overlapping product NAMES across
+ * households but distinct IDs, so ownership cannot be inferred from display
+ * names. Stock movement totals reconcile exactly with fixture balances.
+ * All operation IDs are unique.
+ */
+
+// --- Stable identifiers -------------------------------------------------
+export const HOUSEHOLD_A = 'aaaaaaaa-0000-4000-8000-000000000001';
+export const HOUSEHOLD_B = 'bbbbbbbb-0000-4000-8000-000000000001';
+
+export const FIXTURE_TIMESTAMP = '2026-01-01 00:00:00';
+
+// Explicit baseline column order per table (mirrors 0000_mean_spectrum.sql).
+// 'id' is always first — data comparison keys rows on it.
+export const BASELINE_COLUMNS = Object.freeze({
+  households: ['id', 'name', 'timezone', 'created_at'],
+  locations: ['id', 'household_id', 'name', 'parent_id', 'created_at'],
+  products: ['id', 'household_id', 'name', 'category', 'barcode', 'created_at'],
+  purchase_receipts: ['id', 'household_id', 'shopping_line_id', 'quantity_received', 'recorded_at'],
+  recurring_tasks: ['id', 'household_id', 'name', 'frequency', 'due_date', 'next_due_date', 'supply_requirement_id', 'created_at'],
+  shopping_lines: ['id', 'household_id', 'product_id', 'name', 'quantity', 'unit', 'purchased', 'purchased_at', 'received', 'received_at', 'source_task_occurrence_id', 'created_at'],
+  stock_balances: ['id', 'product_id', 'location_id', 'quantity', 'in_stock', 'last_movement_at'],
+  stock_movements: ['id', 'household_id', 'product_id', 'location_id', 'quantity', 'type', 'reason', 'operation_id', 'occurred_at', 'recorded_at', 'created_at'],
+  task_occurrences: ['id', 'task_id', 'due_date', 'completed_at', 'completed_by', 'operation_id'],
+});
+
+// Foreign-key-safe insertion order.
+export const FIXTURE_INSERT_ORDER = Object.freeze([
+  'households', 'locations', 'products', 'stock_movements', 'stock_balances',
+  'recurring_tasks', 'task_occurrences', 'shopping_lines', 'purchase_receipts',
+]);
+
+// --- Location identifiers ------------------------------------------------
+export const LOC = {
+  A_GARAGE: 'aaaaaaaa-0001-4000-8000-0000000000a1',
+  A_PANTRY: 'aaaaaaaa-0001-4000-8000-0000000000a2',
+  A_TRUCK: 'aaaaaaaa-0001-4000-8000-0000000000a3',
+  A_TRUCK_DRAWER: 'aaaaaaaa-0001-4000-8000-0000000000a4',
+  B_KITCHEN: 'bbbbbbbb-0001-4000-8000-0000000000b1',
+  B_SHED: 'bbbbbbbb-0001-4000-8000-0000000000b2',
+};
+
+// --- Product identifiers --------------------------------------------------
+export const PROD = {
+  A_FILTER: 'aaaaaaaa-0002-4000-8000-0000000000a1',
+  A_DETERGENT: 'aaaaaaaa-0002-4000-8000-0000000000a2',
+  A_BULB: 'aaaaaaaa-0002-4000-8000-0000000000a3',
+  B_FILTER: 'bbbbbbbb-0002-4000-8000-0000000000b1',
+  B_DETERGENT: 'bbbbbbbb-0002-4000-8000-0000000000b2',
+};
+
+// --- Task / occurrence / other identifiers ----------------------------------
+export const TASK = {
+  A_FILTER: 'aaaaaaaa-0003-4000-8000-0000000000a1',
+  A_VACUUM: 'aaaaaaaa-0003-4000-8000-0000000000a2',
+  B_FILTER: 'bbbbbbbb-0003-4000-8000-0000000000b1',
+};
+export const OCC = {
+  A_FILTER_DONE: 'dddddddd-0006-4000-8000-0000000000d1',
+  A_FILTER_PENDING: 'dddddddd-0006-4000-8000-0000000000d2',
+  A_VACUUM_DONE: 'dddddddd-0006-4000-8000-0000000000d3',
+  B_FILTER_DONE: 'dddddddd-0006-4000-8000-0000000000d4',
+  B_FILTER_PENDING: 'dddddddd-0006-4000-8000-0000000000d5',
+};
+export const SHOP = {
+  A_FILTER_LINE: 'cccccccc-0004-4000-8000-0000000000c1',
+  A_DETERGENT_LINE: 'cccccccc-0004-4000-8000-0000000000c2',
+  B_OUTSTANDING_LINE: 'cccccccc-0004-4000-8000-0000000000c3',
+};
+export const MOV_OP = {
+  A_FILTER_PANTRY_IN: 'eeeeeeee-0005-4000-8000-0000000000e1',
+  A_FILTER_PANTRY_OUT: 'eeeeeeee-0005-4000-8000-0000000000e2',
+  A_FILTER_TRUCK_IN: 'eeeeeeee-0005-4000-8000-0000000000e3',
+  A_DETERGENT_IN: 'eeeeeeee-0005-4000-8000-0000000000e4',
+  A_DETERGENT_OUT: 'eeeeeeee-0005-4000-8000-0000000000e5',
+  B_FILTER_IN: 'eeeeeeee-0005-4000-8000-0000000000e6',
+  B_FILTER_OUT: 'eeeeeeee-0005-4000-8000-0000000000e7',
+  B_DETERGENT_IN: 'eeeeeeee-0005-4000-8000-0000000000e8',
+  B_DETERGENT_OUT: 'eeeeeeee-0005-4000-8000-0000000000e9',
+};
+export const BAL = {
+  A_FILTER_PANTRY: 'aaaaaaaa-0007-4000-8000-0000000000a7',
+  A_FILTER_TRUCK: 'aaaaaaaa-0007-4000-8000-0000000000a8',
+  A_DETERGENT_PANTRY: 'aaaaaaaa-0007-4000-8000-0000000000a9',
+  B_FILTER_KITCHEN: 'bbbbbbbb-0007-4000-8000-0000000000b7',
+  B_DETERGENT_SHED: 'bbbbbbbb-0007-4000-8000-0000000000b8',
+};
+export const MOV = {
+  A_FILTER_PANTRY_IN: 'aaaaaaaa-0006-4000-8000-0000000000a601',
+  A_FILTER_PANTRY_OUT: 'aaaaaaaa-0006-4000-8000-0000000000a602',
+  A_FILTER_TRUCK_IN: 'aaaaaaaa-0006-4000-8000-0000000000a603',
+  A_DETERGENT_IN: 'aaaaaaaa-0006-4000-8000-0000000000a604',
+  A_DETERGENT_OUT: 'aaaaaaaa-0006-4000-8000-0000000000a605',
+  B_FILTER_IN: 'bbbbbbbb-0006-4000-8000-0000000000b601',
+  B_FILTER_OUT: 'bbbbbbbb-0006-4000-8000-0000000000b602',
+  B_DETERGENT_IN: 'bbbbbbbb-0006-4000-8000-0000000000b603',
+  B_DETERGENT_OUT: 'bbbbbbbb-0006-4000-8000-0000000000b604',
+};
+export const RECEIPT = {
+  A_FILTER_RECEIPT: 'ffffffff-0008-4000-8000-0000000000f1',
+};
+export const LEGACY = {
+  B_TASK_SUPPLY_REQUIREMENT: 'ffffffff-0009-4000-8000-0000000000f9',
+  OCC_COMPLETED_BY: 'ffffffff-0010-4000-8000-0000000000fa',
+};
+
+// --- Fixture data (baseline schema only) ------------------------------------
+
+export const FIXTURES = Object.freeze({
+  households: [
+    { id: HOUSEHOLD_A, name: 'Synthetic Household A', timezone: 'America/Chicago', created_at: FIXTURE_TIMESTAMP },
+    { id: HOUSEHOLD_B, name: 'Synthetic Household B', timezone: 'America/New_York', created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  locations: [
+    { id: LOC.A_GARAGE, household_id: HOUSEHOLD_A, name: 'Garage', parent_id: null, created_at: FIXTURE_TIMESTAMP },
+    { id: LOC.A_PANTRY, household_id: HOUSEHOLD_A, name: 'Pantry', parent_id: null, created_at: FIXTURE_TIMESTAMP },
+    { id: LOC.A_TRUCK, household_id: HOUSEHOLD_A, name: 'Truck', parent_id: LOC.A_GARAGE, created_at: FIXTURE_TIMESTAMP },
+    { id: LOC.A_TRUCK_DRAWER, household_id: HOUSEHOLD_A, name: 'Truck Drawer', parent_id: LOC.A_TRUCK, created_at: FIXTURE_TIMESTAMP },
+    { id: LOC.B_KITCHEN, household_id: HOUSEHOLD_B, name: 'Kitchen', parent_id: null, created_at: FIXTURE_TIMESTAMP },
+    { id: LOC.B_SHED, household_id: HOUSEHOLD_B, name: 'Shed', parent_id: null, created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  products: [
+    // Overlapping product NAMES across households with distinct IDs.
+    { id: PROD.A_FILTER, household_id: HOUSEHOLD_A, name: 'A/C Filter 20x25', category: 'Home Maintenance', barcode: 'SYNTHETIC-A-FILTER-001', created_at: FIXTURE_TIMESTAMP },
+    { id: PROD.A_DETERGENT, household_id: HOUSEHOLD_A, name: 'Laundry Detergent', category: 'Household', barcode: null, created_at: FIXTURE_TIMESTAMP },
+    { id: PROD.A_BULB, household_id: HOUSEHOLD_A, name: 'LED Bulb 60W Equivalent', category: null, barcode: null, created_at: FIXTURE_TIMESTAMP },
+    { id: PROD.B_FILTER, household_id: HOUSEHOLD_B, name: 'A/C Filter 20x25', category: 'Home Maintenance', barcode: null, created_at: FIXTURE_TIMESTAMP },
+    { id: PROD.B_DETERGENT, household_id: HOUSEHOLD_B, name: 'Laundry Detergent', category: null, barcode: null, created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  stock_movements: [
+    // Household A: positive and negative movements; totals reconcile with balances.
+    { id: MOV.A_FILTER_PANTRY_IN, household_id: HOUSEHOLD_A, product_id: PROD.A_FILTER, location_id: LOC.A_PANTRY, quantity: 6, type: 'receipt', reason: 'Synthetic receipt of filters', operation_id: MOV_OP.A_FILTER_PANTRY_IN, occurred_at: '2026-01-05 09:00:00', recorded_at: '2026-01-05 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.A_FILTER_PANTRY_OUT, household_id: HOUSEHOLD_A, product_id: PROD.A_FILTER, location_id: LOC.A_PANTRY, quantity: -2, type: 'usage', reason: 'Synthetic filter replacement', operation_id: MOV_OP.A_FILTER_PANTRY_OUT, occurred_at: '2026-01-20 09:00:00', recorded_at: '2026-01-20 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.A_FILTER_TRUCK_IN, household_id: HOUSEHOLD_A, product_id: PROD.A_FILTER, location_id: LOC.A_TRUCK_DRAWER, quantity: 1, type: 'adjustment', reason: 'Synthetic transfer to truck stock', operation_id: MOV_OP.A_FILTER_TRUCK_IN, occurred_at: '2026-01-21 09:00:00', recorded_at: '2026-01-21 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.A_DETERGENT_IN, household_id: HOUSEHOLD_A, product_id: PROD.A_DETERGENT, location_id: LOC.A_PANTRY, quantity: 4, type: 'receipt', reason: 'Synthetic receipt', operation_id: MOV_OP.A_DETERGENT_IN, occurred_at: '2026-01-10 09:00:00', recorded_at: '2026-01-10 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.A_DETERGENT_OUT, household_id: HOUSEHOLD_A, product_id: PROD.A_DETERGENT, location_id: LOC.A_PANTRY, quantity: -1, type: 'usage', reason: 'Synthetic consumption', operation_id: MOV_OP.A_DETERGENT_OUT, occurred_at: '2026-01-22 09:00:00', recorded_at: '2026-01-22 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    // Household B: distinct movements; totals reconcile with balances.
+    { id: MOV.B_FILTER_IN, household_id: HOUSEHOLD_B, product_id: PROD.B_FILTER, location_id: LOC.B_KITCHEN, quantity: 3, type: 'receipt', reason: 'Synthetic receipt', operation_id: MOV_OP.B_FILTER_IN, occurred_at: '2026-01-15 09:00:00', recorded_at: '2026-01-15 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.B_FILTER_OUT, household_id: HOUSEHOLD_B, product_id: PROD.B_FILTER, location_id: LOC.B_KITCHEN, quantity: -1, type: 'usage', reason: 'Synthetic consumption', operation_id: MOV_OP.B_FILTER_OUT, occurred_at: '2026-01-25 09:00:00', recorded_at: '2026-01-25 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.B_DETERGENT_IN, household_id: HOUSEHOLD_B, product_id: PROD.B_DETERGENT, location_id: LOC.B_SHED, quantity: 2, type: 'receipt', reason: 'Synthetic receipt', operation_id: MOV_OP.B_DETERGENT_IN, occurred_at: '2026-01-18 09:00:00', recorded_at: '2026-01-18 09:00:00', created_at: FIXTURE_TIMESTAMP },
+    { id: MOV.B_DETERGENT_OUT, household_id: HOUSEHOLD_B, product_id: PROD.B_DETERGENT, location_id: LOC.B_SHED, quantity: -2, type: 'adjustment', reason: 'Synthetic full consumption', operation_id: MOV_OP.B_DETERGENT_OUT, occurred_at: '2026-01-28 09:00:00', recorded_at: '2026-01-28 09:00:00', created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  stock_balances: [
+    // A/C filters (Household A): pantry 6-2=4; truck drawer +1.
+    { id: BAL.A_FILTER_PANTRY, product_id: PROD.A_FILTER, location_id: LOC.A_PANTRY, quantity: 4, in_stock: true, last_movement_at: '2026-01-20 09:00:00' },
+    { id: BAL.A_FILTER_TRUCK, product_id: PROD.A_FILTER, location_id: LOC.A_TRUCK_DRAWER, quantity: 1, in_stock: true, last_movement_at: null },
+    // Laundry detergent (Household A): pantry 4-1=3.
+    { id: BAL.A_DETERGENT_PANTRY, product_id: PROD.A_DETERGENT, location_id: LOC.A_PANTRY, quantity: 3, in_stock: true, last_movement_at: '2026-01-22 09:00:00' },
+    // Household B: kitchen filters 3-1=2; shed detergent 2-2=0 (out of stock).
+    { id: BAL.B_FILTER_KITCHEN, product_id: PROD.B_FILTER, location_id: LOC.B_KITCHEN, quantity: 2, in_stock: true, last_movement_at: '2026-01-25 09:00:00' },
+    { id: BAL.B_DETERGENT_SHED, product_id: PROD.B_DETERGENT, location_id: LOC.B_SHED, quantity: 0, in_stock: false, last_movement_at: '2026-01-28 09:00:00' },
+  ],
+
+  recurring_tasks: [
+    // Household A: filter maintenance task (populated legacy dates) and a
+    // supply-free chore (NULL legacy dates).
+    { id: TASK.A_FILTER, household_id: HOUSEHOLD_A, name: 'Replace A/C Filter', frequency: 'monthly', due_date: '2026-02-01 08:00:00', next_due_date: '2026-03-01 08:00:00', supply_requirement_id: null, created_at: FIXTURE_TIMESTAMP },
+    { id: TASK.A_VACUUM, household_id: HOUSEHOLD_A, name: 'Monthly Vacuuming', frequency: 'monthly', due_date: null, next_due_date: null, supply_requirement_id: null, created_at: FIXTURE_TIMESTAMP },
+    // Household B: weekly filter task with a plain-uuid legacy supply reference
+    // (no FK exists on supply_requirement_id in the baseline schema).
+    { id: TASK.B_FILTER, household_id: HOUSEHOLD_B, name: 'Replace A/C Filter', frequency: 'weekly', due_date: null, next_due_date: '2026-01-15 07:00:00', supply_requirement_id: LEGACY.B_TASK_SUPPLY_REQUIREMENT, created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  task_occurrences: [
+    // Baseline schema: NO household_id column. Ownership is derivable only via
+    // task_id -> recurring_tasks.household_id (verified to remain NULL after 0001).
+    { id: OCC.A_FILTER_DONE, task_id: TASK.A_FILTER, due_date: '2026-01-05 08:00:00', completed_at: '2026-01-05 08:30:00', completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd01' },
+    { id: OCC.A_FILTER_PENDING, task_id: TASK.A_FILTER, due_date: '2026-02-01 08:00:00', completed_at: null, completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd02' },
+    { id: OCC.A_VACUUM_DONE, task_id: TASK.A_VACUUM, due_date: '2026-01-10 09:00:00', completed_at: '2026-01-10 09:15:00', completed_by: LEGACY.OCC_COMPLETED_BY, operation_id: 'dddddddd-0007-4000-8000-0000000000dd03' },
+    { id: OCC.B_FILTER_DONE, task_id: TASK.B_FILTER, due_date: '2026-01-08 07:00:00', completed_at: '2026-01-08 07:20:00', completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd04' },
+    { id: OCC.B_FILTER_PENDING, task_id: TASK.B_FILTER, due_date: '2026-01-15 07:00:00', completed_at: null, completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd05' },
+  ],
+
+  shopping_lines: [
+    // Household A: purchased/received filter line with a purchase receipt;
+    // an outstanding line with a NULL product_id (nullable legacy value).
+    { id: SHOP.A_FILTER_LINE, household_id: HOUSEHOLD_A, product_id: PROD.A_FILTER, name: 'A/C Filter 20x25', quantity: 6, unit: 'each', purchased: true, purchased_at: '2026-01-04 10:00:00', received: true, received_at: '2026-01-05 09:00:00', source_task_occurrence_id: null, created_at: FIXTURE_TIMESTAMP },
+    { id: SHOP.A_DETERGENT_LINE, household_id: HOUSEHOLD_A, product_id: null, name: 'Laundry Detergent', quantity: 1, unit: 'bottle', purchased: false, purchased_at: null, received: false, received_at: null, source_task_occurrence_id: null, created_at: FIXTURE_TIMESTAMP },
+    // Household B: outstanding line referencing its own filter product and a
+    // same-household source occurrence.
+    { id: SHOP.B_OUTSTANDING_LINE, household_id: HOUSEHOLD_B, product_id: PROD.B_FILTER, name: 'A/C Filter 20x25', quantity: 2, unit: 'each', purchased: false, purchased_at: null, received: false, received_at: null, source_task_occurrence_id: OCC.B_FILTER_DONE, created_at: FIXTURE_TIMESTAMP },
+  ],
+
+  purchase_receipts: [
+    // Household A: receipt for the purchased/received filter line (6 received,
+    // matching the +6 stock movement).
+    { id: RECEIPT.A_FILTER_RECEIPT, household_id: HOUSEHOLD_A, shopping_line_id: SHOP.A_FILTER_LINE, quantity_received: 6, recorded_at: '2026-01-05 09:05:00' },
+  ],
+});
+
+/** Expected row counts per table (used for post-insertion verification). */
+export const FIXTURE_ROW_COUNTS = Object.freeze({
+  households: 2,
+  locations: 6,
+  products: 5,
+  stock_movements: 9,
+  stock_balances: 5,
+  recurring_tasks: 3,
+  task_occurrences: 5,
+  shopping_lines: 3,
+  purchase_receipts: 1,
+});
+
+/**
+ * Pure fixture integrity checks (no database involved). Returns an array of
+ * { label, ok, detail }. The runner turns ANY failure into a mandatory
+ * precondition failure BEFORE fixture insertion and before any upgrade.
+ *
+ * @param {Record<string, Array<Record<string, unknown>>>} fixtures
+ *   defaults to the production fixtures; tests may inject corrupted variants.
+ */
+export function checkFixtureIntegrity(fixtures = FIXTURES) {
+  const results = [];
+  const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
+  const rowsOf = (table) => fixtures[table] ?? [];
+  const mapById = (table) => new Map(rowsOf(table).map((r) => [r.id, r]));
+
+  // 1. All nine tables present with the expected counts.
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const expected = FIXTURE_ROW_COUNTS[table];
+    const actual = rowsOf(table).length;
+    add(`fixtures: ${table} has ${expected} rows`, actual === expected, `found ${actual}`);
+  }
+
+  // 2. Unique primary keys per table.
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const ids = rowsOf(table).map((r) => r.id);
+    add(`fixtures: ${table} ids are unique`, new Set(ids).size === ids.length);
+  }
+
+  // 3. Unique operation IDs (stock_movements + task_occurrences).
+  const opIds = [
+    ...rowsOf('stock_movements').map((r) => r.operation_id),
+    ...rowsOf('task_occurrences').map((r) => r.operation_id),
+  ];
+  add('fixtures: operation IDs are unique across movements and occurrences',
+    new Set(opIds).size === opIds.length);
+
+  const households = mapById('households');
+  const locations = mapById('locations');
+  const products = mapById('products');
+  const tasks = mapById('recurring_tasks');
+  const shopping = mapById('shopping_lines');
+  const movements = mapById('stock_movements');
+
+  // 4. Every household reference resolves to a fixture household.
+  for (const [table, map] of [
+    ['locations', locations], ['products', products],
+    ['stock_movements', movements], ['recurring_tasks', tasks],
+    ['shopping_lines', shopping],
+    ['purchase_receipts', mapById('purchase_receipts')],
+  ]) {
+    const unresolved = [...map.values()].filter((r) => !households.has(r.household_id));
+    add(`fixtures: ${table}.household_id references resolve`, unresolved.length === 0,
+      unresolved.length ? `${unresolved.length} unresolved` : '');
+  }
+
+  // 5. Location parent references resolve within the same household; nested
+  //    chain exists (Household A: garage -> truck -> truck drawer).
+  const badParents = [...locations.values()].filter((r) => {
+    if (r.parent_id === null || r.parent_id === undefined) return false;
+    const parent = locations.get(r.parent_id);
+    return !parent || parent.household_id !== r.household_id;
+  });
+  add('fixtures: location parent references resolve within the same household', badParents.length === 0);
+  add('fixtures: nested location chain exists (truck -> truck drawer)',
+    locations.get(LOC.A_TRUCK_DRAWER)?.parent_id === LOC.A_TRUCK &&
+    locations.get(LOC.A_TRUCK)?.parent_id === LOC.A_GARAGE);
+
+  // 6. Product and location references resolve.
+  const badProductRefs = [
+    ...rowsOf('shopping_lines').filter((r) => r.product_id !== null && r.product_id !== undefined && !products.has(r.product_id)),
+    ...rowsOf('stock_balances').filter((r) => !products.has(r.product_id)),
+    ...rowsOf('stock_movements').filter((r) => !products.has(r.product_id)),
+  ];
+  add('fixtures: product references resolve', badProductRefs.length === 0);
+  const badLocationRefs = [
+    ...rowsOf('stock_balances').filter((r) => !locations.has(r.location_id)),
+    ...rowsOf('stock_movements').filter((r) => r.location_id !== null && r.location_id !== undefined && !locations.has(r.location_id)),
+  ];
+  add('fixtures: balance/movement location references resolve', badLocationRefs.length === 0);
+
+  // 7. Stock movement totals reconcile with fixture balances per
+  //    (product, location); in_stock matches quantity > 0.
+  for (const bal of rowsOf('stock_balances')) {
+    const sum = rowsOf('stock_movements')
+      .filter((m) => m.product_id === bal.product_id && m.location_id === bal.location_id)
+      .reduce((acc, m) => acc + m.quantity, 0);
+    add(`fixtures: balance ${bal.id} reconciles with movements (sum=${sum}, balance=${bal.quantity})`,
+      sum === bal.quantity);
+    add(`fixtures: balance ${bal.id} in_stock matches quantity`, bal.in_stock === (bal.quantity > 0));
+  }
+
+  // 8. Overlapping product names across households with distinct IDs.
+  const nameA = rowsOf('products').filter((p) => p.household_id === HOUSEHOLD_A).map((p) => p.name);
+  const nameB = rowsOf('products').filter((p) => p.household_id === HOUSEHOLD_B).map((p) => p.name);
+  const overlap = nameA.filter((n) => nameB.includes(n));
+  add('fixtures: overlapping product names exist across households', overlap.length >= 1,
+    `overlap: ${overlap.join(', ') || '(none)'}`);
+  add('fixtures: overlapping names have distinct IDs per household',
+    overlap.every((n) => {
+      const a = rowsOf('products').find((p) => p.name === n && p.household_id === HOUSEHOLD_A);
+      const b = rowsOf('products').find((p) => p.name === n && p.household_id === HOUSEHOLD_B);
+      return a && b && a.id !== b.id;
+    }));
+
+  // 9. Occurrences reference existing tasks; both households represented;
+  //    completed and pending occurrences exist for Household A.
+  const badOccurrences = rowsOf('task_occurrences').filter((o) => !tasks.has(o.task_id));
+  add('fixtures: occurrences reference existing tasks', badOccurrences.length === 0);
+  const occHouseholds = new Set(
+    rowsOf('task_occurrences').map((o) => tasks.get(o.task_id)?.household_id).filter(Boolean),
+  );
+  add('fixtures: both households represented through occurrences',
+    occHouseholds.has(HOUSEHOLD_A) && occHouseholds.has(HOUSEHOLD_B));
+  const occA = rowsOf('task_occurrences')
+    .filter((o) => tasks.get(o.task_id)?.household_id === HOUSEHOLD_A);
+  add('fixtures: Household A has completed and pending occurrences',
+    occA.some((o) => o.completed_at !== null && o.completed_at !== undefined) &&
+    occA.some((o) => o.completed_at === null || o.completed_at === undefined));
+
+  // 10. Receipts reference existing shopping lines of the same household.
+  const badReceipts = rowsOf('purchase_receipts').filter((r) => {
+    const line = shopping.get(r.shopping_line_id);
+    return !line || line.household_id !== r.household_id;
+  });
+  add('fixtures: receipts reference same-household shopping lines', badReceipts.length === 0);
+
+  // 11. Nullable legacy values: both NULL and populated where the schema
+  //     permits.
+  add('fixtures: shopping_lines.product_id includes NULL and populated values',
+    rowsOf('shopping_lines').some((r) => r.product_id === null) &&
+    rowsOf('shopping_lines').some((r) => r.product_id !== null));
+  add('fixtures: recurring_tasks legacy dates include NULL and populated values',
+    rowsOf('recurring_tasks').some((r) => r.due_date === null) &&
+    rowsOf('recurring_tasks').some((r) => r.due_date !== null));
+  add('fixtures: recurring_tasks.supply_requirement_id includes NULL and populated values',
+    rowsOf('recurring_tasks').some((r) => r.supply_requirement_id === null) &&
+    rowsOf('recurring_tasks').some((r) => r.supply_requirement_id !== null));
+  add('fixtures: stock_balances.last_movement_at includes NULL and populated values',
+    rowsOf('stock_balances').some((r) => r.last_movement_at === null) &&
+    rowsOf('stock_balances').some((r) => r.last_movement_at !== null));
+  add('fixtures: products nullable legacy fields include NULL and populated values',
+    rowsOf('products').some((r) => r.category === null && r.barcode === null) &&
+    rowsOf('products').some((r) => r.category !== null && r.barcode !== null));
+
+  return results;
+}

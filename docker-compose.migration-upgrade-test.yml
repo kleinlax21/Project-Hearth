@@ -1,0 +1,30 @@
+# Stage 2A.1B-WP2B-1 — Isolated upgrade-verification target.
+#
+# Dedicated, disposable PostgreSQL 16 instance used ONLY by
+# tools/migration-recovery/run-upgrade-verification.mjs. It is fully
+# isolated from the development (5432) and test (5433) databases and from
+# the WP2A migration-test target (5434); the upgrade target guard refuses
+# every port/database combination except this one.
+#
+# Credentials are supplied via the environment; there is no default and no
+# fallback. The file fails fast if the password variable is unset or empty:
+#   HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD=... docker compose -f docker-compose.migration-upgrade-test.yml up -d
+name: hearth-migration-upgrade-test
+
+services:
+  migration-upgrade-test:
+    image: postgres:16-alpine
+    container_name: hearth-migration-upgrade-test
+    environment:
+      POSTGRES_DB: hearth_migration_upgrade_test
+      POSTGRES_USER: hearth_upgrade_test
+      # No fallback: compose errors out if the variable is unset or empty.
+      POSTGRES_PASSWORD: ${HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD:?HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD must be set}
+    ports:
+      # Loopback-only host mapping; the container-internal port stays 5432.
+      - "127.0.0.1:5435:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hearth_upgrade_test -d hearth_migration_upgrade_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 10

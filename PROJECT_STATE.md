@@ -6,8 +6,8 @@
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2A-R3 — verification CLI exit status + falsy rejection handling (complete; pending independent review). WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review.
-- **Last updated:** 2026-12-16
+- **Current ticket:** Stage 2A.1B-WP2B-1 — isolated existing-household upgrade verification workflow prepared (mock-only; complete, pending independent review). Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; R3 pending review.
+- **Last updated:** 2026-12-17
 
 ## Work Log
 
@@ -19,6 +19,7 @@
 | 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
 | 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
 | 2026-12-16 | Stage 2A.1B-WP2A-R3 | **Complete, pending independent review** | CLI exit-status correction (R3-01) + falsy thrown/rejected handling (R3-02); `executeCommand` dispatch extraction; 45 mocked regression tests — all pass; mock-only, no database contacted |
+| 2026-12-17 | Stage 2A.1B-WP2B-1 | **Complete, pending independent review** | Isolated existing-household upgrade verification workflow prepared (mock-only): upgrade-target-guard (5435), deterministic two-household fixtures, upgrade runner with mandatory preconditions + baseline/upgrade/repeatability phases, safe-report redaction applied to WP2A runner; 73 mocked regression tests — all pass; no database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -507,3 +508,33 @@ WP2A-R2 **complete, accepted by independent review** (review of `8dc5663` also a
 ### Status
 
 WP2A-R3 **complete, pending independent review**. WP2B remains pending separate authorization.
+
+---
+
+## Stage 2A.1B-WP2B-1 — Isolated Existing-Household Upgrade Verification (prepared, mock-only)
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `4d722b9`
+**Scope:** Workflow PREPARATION only. **MOCK-ONLY assignment: no live database connections of any kind; no Docker commands; no real migrations executed; no evidence files written by tests.** The live upgrade run against the disposable 5435 target is WP2B-2, pending separate authorization.
+
+### What was built (tools/migration-recovery/)
+
+- `upgrade-target-guard.mjs` — fail-closed configuration validation for the isolated UPGRADE target: exactly `127.0.0.1:5435`, database `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, non-empty password, no query parameters or fragments. Validation only — never connects. It rejects every WP2A/dev/test target (ports 5434/5432/5433, wrong databases/users), so neither runner can consume the other's target; the cross-guard rejection is itself a regression-tested check.
+- `fixtures.mjs` — deterministic two-household synthetic fixtures (households 2, locations 6, products 5, stock_movements 9, stock_balances 5, recurring_tasks 3, task_occurrences 5, shopping_lines 3, purchase_receipts 1) with stable UUIDs, explicit baseline column lists per table, FK-safe insertion order, and pure `checkFixtureIntegrity()` (unique IDs, reference resolution, nested location chain, balance/movement reconciliation, NULL/populated legacy-value coverage, overlapping product names across households with distinct IDs).
+- `run-upgrade-verification.mjs` — the upgrade runner. Subcommands: `target-protection` (config-validation rejection matrix, no connections), `preflight` (read-only identity + empty-database check), `all` (full workflow). The full workflow: mandatory identity + empty-database preconditions on ONE dedicated physical client (a previously populated upgrade target is REFUSED, never reset) → approved SHA-256 artifact verification → fixture-integrity validation → baseline-only phase (isolated temp directory with a byte-identical 0000 copy and a derived single-entry journal, applied via the installed Drizzle migrator; mandatory history precondition: exactly 1 correct record; candidate 0001 proven absent) → transactional fixture insertion with exact count verification → capture of ALL original application rows (original columns, ORDER BY id) → upgrade phase (candidate 0001 via the installed Drizzle migrator) → verification (exact row preservation, additive 0001 defaults on existing rows, `task_occurrences.household_id` stays NULL with ownership derivable via task_id, catalog shape 9 tables / 71 columns / 16 FKs / 23 indexes / 2 history entries) → repeatability pass (second full-directory `migrate()` leaves data, schema and history unchanged). Dedicated client released in `finally`; pool ended after release on all paths. Injectable seams (`configureSeams`/`resetSeams`) mirror the WP2A runner.
+- `safe-report.mjs` — shared credential redaction (`redactSensitive`, `describeThrown`, `registerSecret`, `registerPasswordFromUrl`, `clearRegisteredSecrets`, `getRegisteredSecretCount`).
+- `docker-compose.migration-upgrade-test.yml` (repo root) — isolated disposable target definition: explicit project name `hearth-migration-upgrade-test`, postgres:16-alpine, loopback-only `127.0.0.1:5435:5432`, credentials exclusively via `HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD` with no fallback (`:?` fail-fast). NOT started in this assignment.
+
+### Independent-review finding corrected in the WP2A runner
+
+`run-verification.mjs` error reporting now delegates to `safe-report.mjs`: the previously local `describeThrown()` forwarded `error.message` without redaction (a synthetic connection error containing a credential-bearing URL could expose it); `requireTargetUrl()` registers the supplied password for redaction; the Scenario C failure record uses the safe description. Behaviour is otherwise unchanged; all 45 pre-existing regression tests still pass.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **73/73 PASS, exit 0** (45 pre-existing preserved + 28 new in `tests/upgrade-verification.test.mjs`).
+- New coverage: guard rejection matrix (17 rejection classes + positive control + WP2A cross-guard), approved hash verification incl. tamper detection, baseline directory preparation (byte-identical 0000, single-entry derived journal, source untouched), fixture integrity incl. corrupted-variant detection, pure check functions, core upgrade orchestration with the REAL installed Drizzle migrator against a stateful mock (phase ordering: baseline-only → upgrade → repeatability; migrate never reached when identity/empty-database preconditions fail; fixture insert failure rolls back and never reaches the upgrade), connection lifecycle (release + pool end on success/failure/checkout-failure; fail-closed before pool creation on invalid config), and real CLI dispatch (`target-protection` → 0, invalid command → 2, `all` → 0/1 fail-closed, `preflight` fail-closed on wrong identity).
+- Non-mutating checks: `node --check` clean on all touched modules; `git diff --check` reports only the pre-existing `AGENTS.md` EOF blank line (pre-existing working-tree change, untouched by this assignment).
+
+### Limitations
+
+- Mock-only: dedicated-client behaviour, real PostgreSQL 16 upgrade execution, the 5435→5432 host mapping (docker inspect) and real evidence generation remain for the authorized WP2B-2 live run.
+- WP2B-1 is **not** independently approved; this record documents self-verification only.
