@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `251ccc2` — fix(stage2a): prevent false PASS evidence and preserve structured verification results (WP2B-1-R2B-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2B-2 — LIVE isolated PostgreSQL upgrade verification against the authorized 5435 target executed successfully (134/134 checks, PASS evidence saved); pending Codex independent review. WP2A migration results and the R2B/R2B-R1 corrections accepted by independent review; WP2B-1-R2B-R1 (`251ccc2`) approved progression to WP2B-2.
+- **Current ticket:** Stage 2A.1B-WP3A — isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill) prepared and statically verified (163/163 regression tests); pending independent review. WP2B-2 live upgrade verification approved by Codex independent review (approval communicated by Robert, 2026-12-17).
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -24,6 +24,7 @@
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R2A | **Complete, pending independent review** | Three additional independent-review findings corrected (mock-only): R2A-01 household fixture consistency checks + `insertFixtures`/integrity seam consistency; R2A-02 lossless PostgreSQL timestamp capture via server-side `to_char(col, 'YYYY-MM-DD HH24:MI:SS.US')` (application-record precision — NOT journal timestamps); R2A-03 candidate catalog metadata verification (71-column identity set, additive column metadata, legacy shape, premature-FK absence, index-to-table associations); 113 mocked regression tests — all pass; no database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R2B / R2B-R1 | **Complete — R2B-R1 APPROVED by Codex independent review of `251ccc2`** | Credential protection, run-scoped evidence, evidence finalization and serialization integrity; 151 mocked regression tests — all pass; Codex confirmed the controlled live workflow and approved progression to WP2B-2 |
 | 2026-12-17 | Stage 2A.1B-WP2B-2 | **Complete — live verification PASS, pending independent review** | LIVE isolated upgrade verification executed ONCE against the authorized `hearth-migration-upgrade-test` target (127.0.0.1:5435): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0; evidence saved `evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (PASS); post-run regression 151/151 with evidence hashes unchanged; container and database preserved for review |
+| 2026-12-17 | Stage 2A.1B-WP3A | **Complete — candidate prepared, statically verified, pending independent review** | Isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill only) generated via `generate --custom` in `tools/migration-recovery/wp3/`; 4 breakpoint-separated statements (table locks; prerequisite gates; NULL-only backfill; postcondition gates); no BEGIN/COMMIT (single Drizzle migrator transaction); 163/163 regression tests; no live database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -126,7 +127,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — PENDING INDEPENDENT REVIEW.** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history.
+- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — approved by Codex independent review (approval communicated by Robert, 2026-12-17).** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history. WP3A (isolated candidate custom migration 0002, data backfill only) is prepared and statically verified (163/163 tests); pending independent review; WP3B live verification requires separate authorization.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -744,3 +745,44 @@ node --test tools/migration-recovery/tests/                       # 151/151 PASS
 - Evidence preserved: `tools/migration-recovery/evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (status PASS).
 - Container `hearth-migration-upgrade-test` left running with its database and anonymous volume preserved for Codex independent review. No teardown, deletion, reset or `docker compose down` performed; destructive removal requires separate explicit product-owner approval.
 - WP2B-2 is **not** independently approved; this record documents self-verification only. WP3 not begun.
+---
+
+## Stage 2A.1B-WP3A — Isolated candidate custom migration 0002: task_occurrences household ownership backfill
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `7dd8e63`
+**Scope:** Isolated generation + static verification of candidate data-backfill migration 0002 only. **No live database was contacted; no Docker command was run; no migration was executed.** Active application files, active schema, active journal, dependencies and lockfiles untouched.
+
+### Independent review context
+
+WP2B-2 (live isolated upgrade verification) was approved by Codex independent review (approval communicated by Robert, 2026-12-17). WP3A itself is NOT independently approved; this record documents self-verification only.
+
+### What was built
+
+- `tools/migration-recovery/wp3/` — isolated generation workspace: byte-identical copies of the approved 0000/0001 SQL + snapshots + journal, plus isolated `drizzle.config.ts` (schema `../schema.ts`, out `./migrations`, dialect postgresql, no `dbCredentials`).
+- Candidate generated with installed Drizzle Kit 0.31.11 via the supported `generate --custom` mechanism (`--name backfill_task_occurrence_households`); the empty stub was replaced with hand-authored SQL.
+- `tools/migration-recovery/tests/wp3-candidate.test.mjs` — 12 focused regression tests (no DB, no Docker).
+
+### Candidate 0002 (data backfill only)
+
+Four breakpoint-separated statements: (1) `LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE`; (2) prerequisite DO block aborting on orphan occurrences / NULL task households / missing households / conflicting non-null ownership; (3) backfill updating ONLY NULL-household rows via `task_id -> recurring_tasks.id -> household_id` with transaction-local `set_config` bookkeeping; (4) postcondition DO block (no NULLs, no mismatches, no orphans, no invalid authoritative, populated count identity). No schema changes; NOT NULL enforcement and occurrence household FK deferred to WP4. No BEGIN/COMMIT — the installed Drizzle migrator (`PgDialect.migrate`, drizzle-orm 0.45.4) executes all pending statements plus the history INSERT in ONE session transaction; any RAISE EXCEPTION rolls back the whole migration.
+
+### Hashes and metadata
+
+- Candidate 0002 SQL SHA-256: `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e`
+- Journal: entries idx 0/1 preserved deep-equal to the approved journal; candidate idx 2, when 1797527721411, breakpoints true.
+- Snapshot 0002: id `9ee10fc6-8026-48a7-99b4-4bf06756d0bb`, prevId `48e264db-7651-4fd3-a2a5-0175a3e15212` (= 0001 id); `tables` deep-equal to 0001 (data-only migration produces no structural diff).
+- Approved artifact hashes re-verified unchanged: 0000 `7191e76b…e55a37`, 0001 `49f21b66…0760a38`, snapshots `5694f7a2…da56363` / `fe9a6a08…7a86cb`, WP2B live evidence `edc2d65f…db485c` (status PASS). Approved WP2 migration directory verified untouched after all runs.
+
+### Windows / Drizzle Kit path findings (empirical)
+
+- `--schema` with Windows backslashes fails glob resolution; forward-slash paths work.
+- An absolute `--out` outside the project root is path-joined under the discovered project root and fails (`ENOENT`); `prepareAndMigratePg` swallows the error (exit 0, error only on stderr). The regression suite uses a repo-root temp directory with relative `--out ./migrations` for the second-generation check.
+
+### Regression results
+
+`node --test tools/migration-recovery/tests/` — **163/163 PASS, exit 0** (151 preserved + 12 new).
+
+### Status
+
+- WP2B-2 approved by Codex independent review (approval communicated by Robert).
+- WP3A candidate is prepared and statically verified only; NOT independently approved. No live execution. WP3B (live verification of the full chain incl. 0002 against an isolated target) requires separate authorization; it was NOT started.

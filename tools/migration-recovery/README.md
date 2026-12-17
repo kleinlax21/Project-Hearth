@@ -715,3 +715,106 @@ node --test tools/migration-recovery/tests/                      # 151/151 PASS 
   anonymous volume preserved for Codex independent review. No teardown,
   deletion, reset or `down` was performed; destructive removal requires
   separate explicit product-owner approval.
+---
+
+# Stage 2A.1B-WP3A — Isolated candidate custom migration 0002: task_occurrences household ownership backfill (prepared, statically verified)
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `7dd8e63`
+**Status:** candidate prepared and statically verified only. **No live database was contacted and no Docker command was run in this work package.** WP3A is not independently approved; live verification (WP3B) requires separate authorization.
+
+## Purpose
+
+Backfill `task_occurrences.household_id` from the authoritative ownership
+relationship `task_occurrences.task_id -> recurring_tasks.id ->
+recurring_tasks.household_id`. DATA BACKFILL ONLY: no schema changes, no
+constraints (NOT NULL enforcement and the occurrence household foreign key
+belong to WP4 and are deliberately not implemented), no active application
+files touched.
+
+## Isolated workspace (`wp3/`)
+
+| Path | Role |
+|---|---|
+| `wp3/drizzle.config.ts` | Isolated Drizzle Kit config (schema `../schema.ts`, out `./migrations`, dialect postgresql, no `dbCredentials`) |
+| `wp3/migrations/0000_mean_spectrum.sql`, `0001_additive_stage2a.sql` | Byte-identical copies of the approved WP2 chain |
+| `wp3/migrations/meta/0000_snapshot.json`, `0001_snapshot.json` | Byte-identical copies of the approved snapshots |
+| `wp3/migrations/meta/_journal.json` | Approved 0000/0001 entries preserved + candidate idx 2 entry |
+| `wp3/migrations/0002_backfill_task_occurrence_households.sql` | The candidate custom migration (hand-authored after `--custom` scaffolding) |
+| `wp3/migrations/meta/0002_snapshot.json` | Generated snapshot; `tables` deep-equal to 0001 (data-only migration → no structural diff) |
+| `tests/wp3-candidate.test.mjs` | 12 focused regression tests (no DB, no Docker) |
+
+## Generation command (reproducible)
+
+Run from `tools/migration-recovery/wp3/`:
+
+```powershell
+node ..\..\..\node_modules\drizzle-kit\bin.cjs generate --config drizzle.config.ts --custom --name backfill_task_occurrence_households
+```
+
+Installed tooling: drizzle-kit 0.31.11, drizzle-orm 0.45.4 (hoisted root
+`node_modules`; no dependency changes). `--custom` produces an empty SQL stub
+plus a full snapshot; because the isolated schema is unchanged relative to the
+0001 snapshot, the snapshot's `tables` are deep-equal to 0001 (only
+`id`/`prevId`/`_meta` differ) — confirming a data-only migration produces no
+structural diff. The empty stub was then replaced with the hand-authored SQL
+described below.
+
+### Windows / Drizzle Kit path findings (empirical)
+
+- `--schema` with Windows backslashes fails glob resolution ("No schema files
+  found"); forward-slash paths work.
+- An absolute `--out` outside the project root is path-joined under the
+  discovered project root and fails (`ENOENT`); `prepareAndMigratePg` swallows
+  the error (exit 0, error only on stderr).
+- The regression suite therefore runs its second-generation check with a temp
+  directory inside the repo root and a relative `--out ./migrations`.
+
+## Candidate 0002 SQL semantics (4 breakpoint-separated statements)
+
+1. `LOCK TABLE "recurring_tasks" IN SHARE MODE, "task_occurrences" IN SHARE ROW EXCLUSIVE MODE` — stabilises the dataset for the duration of the migration transaction; application writers block only for that duration; a deadlock-detector abort is fail-closed (whole transaction rolls back). Migrations should run in a maintenance window.
+2. Prerequisite DO block — aborts (`RAISE EXCEPTION`) on orphan occurrences, NULL/missing authoritative task households, or conflicting non-null occurrence ownership. Conflicts are never silently corrected.
+3. Backfill DO block — records the pre-update populated count via transaction-local `set_config(..., true)`, then updates ONLY rows whose `household_id` IS SQL NULL, deriving the value exclusively from the parent recurring task; records the `GET DIAGNOSTICS` row count.
+4. Postcondition DO block — fails closed if the bookkeeping settings are missing; aborts unless no NULL ownership remains, every occurrence agrees with its parent task, no orphan occurrences, no invalid authoritative relationships, and populated count == pre count + updated count.
+
+No BEGIN/COMMIT: the installed Drizzle migrator (`PgDialect.migrate`,
+drizzle-orm 0.45.4) executes all pending migration statements plus the
+`__drizzle_migrations` history INSERT inside ONE session transaction; any
+RAISE EXCEPTION rolls back the entire migration and the history row is written
+only after success. Empty datasets pass trivially; already-backfilled datasets
+are unaffected (the UPDATE matches no rows); re-execution is normally prevented
+by the migrator's history-based skip (`created_at` ordering).
+## Artifact hashes (SHA-256)
+
+| Artifact | Hash |
+|---|---|
+| `wp3/migrations/0002_backfill_task_occurrence_households.sql` | `530575fb8309e11fcb112b7cb9ec9c2b93600c4699d03c67860db4692ea32a8e` |
+| Approved `0000_mean_spectrum.sql` (unchanged) | `7191e76b2807de15327368f340ea6cb309b4101a207088518f665f8248e55a37` |
+| Approved `0001_additive_stage2a.sql` (unchanged) | `49f21b66dd481bbfa826296655b15dd782dcfbc1da06905e28852507c7760a38` |
+
+Journal: candidate entry idx 2, when 1797527721411, breakpoints true; entries 0/1 preserved deep-equal to the approved journal. Snapshot: 0002 `id` `9ee10fc6-8026-48a7-99b4-4bf06756d0bb`, `prevId` `48e264db-7651-4fd3-a2a5-0175a3e15212` (= 0001 snapshot id); `tables` deep-equal to 0001.
+
+## Static verification
+
+```powershell
+node --test tools/migration-recovery/tests/
+```
+
+**163/163 PASS, exit 0** — 151 pre-existing tests preserved + 12 new
+`wp3-candidate.test.mjs` tests: approved-hash integrity, WP2B live-evidence
+hash, byte-identical predecessor copies, journal ordering/integrity, the
+installed `readMigrationFiles` loading the candidate chain, snapshot chaining
+and data-only equality, candidate SQL structure (breakpoints, failure handling,
+no schema mutation/DDL/transactions/identifier literals), a second
+file-based generation run reporting no schema changes and creating no artifacts,
+and the approved WP2 migration directory remaining untouched.
+
+## WP3B live verification plan (NOT executed; requires separate authorization)
+
+1. Authorize a fresh isolated target (new dedicated port/database/user, following the 5435 pattern) with fail-closed guard validation mirroring `upgrade-target-guard.mjs`.
+2. Prepare fixtures containing NULL `task_occurrences.household_id` rows plus each failure mode the prerequisite block must reject (orphan occurrence, NULL task household, missing household, conflicting non-null ownership) — each verified in an isolated run/transaction that rolls back.
+3. Execute 0000 → 0001 → 0002 via the installed Drizzle migrator; verify backfill correctness, postcondition gates, history recording (3 entries), repeatability (second run is a no-op), and legacy preservation.
+4. Preserve run-scoped evidence; no teardown without separate approval.
+
+## Status
+
+Candidate only. Not executed against any database. Not independently approved. WP3B live verification is a future, separately authorized assignment.

@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1797448172558,
+      "tag": "0000_mean_spectrum",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1797457735859,
+      "tag": "0001_additive_stage2a",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797527721411,
+      "tag": "0002_backfill_task_occurrence_households",
+      "breakpoints": true
+    }
+  ]
+}
