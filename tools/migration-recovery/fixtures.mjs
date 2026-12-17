@@ -7,11 +7,50 @@
  * this stage (it is added nullable by candidate 0001), recurring_tasks has
  * only baseline columns, stock_balances has no threshold column yet.
  *
- * Two independent households with overlapping product NAMES across
- * households but distinct IDs, so ownership cannot be inferred from display
- * names. Stock movement totals reconcile exactly with fixture balances.
- * All operation IDs are unique.
+ * Two independent households with overlapping product NAMES and overlapping
+ * location NAMES across households but distinct IDs, so ownership cannot be
+ * inferred from display names. Stock movement totals reconcile exactly with
+ * fixture balances. All operation IDs are unique.
+ *
+ * R1-01 correction: every UUID-typed fixture value uses canonical lowercase
+ * 8-4-4-4-12 formatting (the nine stock_movements.id and five
+ * task_occurrences.operation_id values previously carried 14-character final
+ * groups). UUID_COLUMNS / NULLABLE_UUID_COLUMNS mirror the preserved 0000
+ * schema, and checkFixtureIntegrity() validates EVERY non-null UUID field
+ * against the canonical pattern BEFORE any migration execution.
  */
+
+// --- Canonical UUID validation (R1-01) --------------------------------------
+// Canonical lowercase UUID formatting: 8-4-4-4-12 hex groups. Every UUID-typed
+// fixture field is validated against this pattern before any migration runs.
+export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function isValidUuid(value) {
+  return typeof value === 'string' && UUID_PATTERN.test(value);
+}
+
+// UUID-typed columns per the preserved 0000_mean_spectrum.sql schema.
+export const UUID_COLUMNS = Object.freeze({
+  households: ['id'],
+  locations: ['id', 'household_id', 'parent_id'],
+  products: ['id', 'household_id'],
+  purchase_receipts: ['id', 'household_id', 'shopping_line_id'],
+  recurring_tasks: ['id', 'household_id', 'supply_requirement_id'],
+  shopping_lines: ['id', 'household_id', 'product_id', 'source_task_occurrence_id'],
+  stock_balances: ['id', 'product_id', 'location_id'],
+  stock_movements: ['id', 'household_id', 'product_id', 'location_id', 'operation_id'],
+  task_occurrences: ['id', 'task_id', 'completed_by', 'operation_id'],
+});
+
+// UUID columns the baseline schema declares NULLable; a null value is only
+// permitted for these columns.
+export const NULLABLE_UUID_COLUMNS = Object.freeze({
+  locations: ['parent_id'],
+  recurring_tasks: ['supply_requirement_id'],
+  shopping_lines: ['product_id', 'source_task_occurrence_id'],
+  stock_movements: ['location_id'],
+  task_occurrences: ['completed_by'],
+});
 
 // --- Stable identifiers -------------------------------------------------
 export const HOUSEHOLD_A = 'aaaaaaaa-0000-4000-8000-000000000001';
@@ -95,15 +134,26 @@ export const BAL = {
   B_DETERGENT_SHED: 'bbbbbbbb-0007-4000-8000-0000000000b8',
 };
 export const MOV = {
-  A_FILTER_PANTRY_IN: 'aaaaaaaa-0006-4000-8000-0000000000a601',
-  A_FILTER_PANTRY_OUT: 'aaaaaaaa-0006-4000-8000-0000000000a602',
-  A_FILTER_TRUCK_IN: 'aaaaaaaa-0006-4000-8000-0000000000a603',
-  A_DETERGENT_IN: 'aaaaaaaa-0006-4000-8000-0000000000a604',
-  A_DETERGENT_OUT: 'aaaaaaaa-0006-4000-8000-0000000000a605',
-  B_FILTER_IN: 'bbbbbbbb-0006-4000-8000-0000000000b601',
-  B_FILTER_OUT: 'bbbbbbbb-0006-4000-8000-0000000000b602',
-  B_DETERGENT_IN: 'bbbbbbbb-0006-4000-8000-0000000000b603',
-  B_DETERGENT_OUT: 'bbbbbbbb-0006-4000-8000-0000000000b604',
+  // R1-01 correction: canonical 8-4-4-4-12 UUID formatting (final group is
+  // exactly 12 hex characters; the previous values carried 14).
+  A_FILTER_PANTRY_IN: 'aaaaaaaa-0006-4000-8000-00000000a601',
+  A_FILTER_PANTRY_OUT: 'aaaaaaaa-0006-4000-8000-00000000a602',
+  A_FILTER_TRUCK_IN: 'aaaaaaaa-0006-4000-8000-00000000a603',
+  A_DETERGENT_IN: 'aaaaaaaa-0006-4000-8000-00000000a604',
+  A_DETERGENT_OUT: 'aaaaaaaa-0006-4000-8000-00000000a605',
+  B_FILTER_IN: 'bbbbbbbb-0006-4000-8000-00000000b601',
+  B_FILTER_OUT: 'bbbbbbbb-0006-4000-8000-00000000b602',
+  B_DETERGENT_IN: 'bbbbbbbb-0006-4000-8000-00000000b603',
+  B_DETERGENT_OUT: 'bbbbbbbb-0006-4000-8000-00000000b604',
+};
+// R1-01 correction: task_occurrence operation IDs were previously inline
+// literals with 14-character final UUID groups; canonicalised here.
+export const OCC_OP = {
+  A_FILTER_DONE: 'dddddddd-0007-4000-8000-00000000dd01',
+  A_FILTER_PENDING: 'dddddddd-0007-4000-8000-00000000dd02',
+  A_VACUUM_DONE: 'dddddddd-0007-4000-8000-00000000dd03',
+  B_FILTER_DONE: 'dddddddd-0007-4000-8000-00000000dd04',
+  B_FILTER_PENDING: 'dddddddd-0007-4000-8000-00000000dd05',
 };
 export const RECEIPT = {
   A_FILTER_RECEIPT: 'ffffffff-0008-4000-8000-0000000000f1',
@@ -127,7 +177,10 @@ export const FIXTURES = Object.freeze({
     { id: LOC.A_TRUCK, household_id: HOUSEHOLD_A, name: 'Truck', parent_id: LOC.A_GARAGE, created_at: FIXTURE_TIMESTAMP },
     { id: LOC.A_TRUCK_DRAWER, household_id: HOUSEHOLD_A, name: 'Truck Drawer', parent_id: LOC.A_TRUCK, created_at: FIXTURE_TIMESTAMP },
     { id: LOC.B_KITCHEN, household_id: HOUSEHOLD_B, name: 'Kitchen', parent_id: null, created_at: FIXTURE_TIMESTAMP },
-    { id: LOC.B_SHED, household_id: HOUSEHOLD_B, name: 'Shed', parent_id: null, created_at: FIXTURE_TIMESTAMP },
+    // R1-01/assignment correction: overlapping LOCATION name across households
+    // (distinct IDs; the 39-row dataset is preserved by renaming this synthetic
+    // location instead of adding a row). The truck hierarchy is untouched.
+    { id: LOC.B_SHED, household_id: HOUSEHOLD_B, name: 'Garage', parent_id: null, created_at: FIXTURE_TIMESTAMP },
   ],
 
   products: [
@@ -177,11 +230,12 @@ export const FIXTURES = Object.freeze({
   task_occurrences: [
     // Baseline schema: NO household_id column. Ownership is derivable only via
     // task_id -> recurring_tasks.household_id (verified to remain NULL after 0001).
-    { id: OCC.A_FILTER_DONE, task_id: TASK.A_FILTER, due_date: '2026-01-05 08:00:00', completed_at: '2026-01-05 08:30:00', completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd01' },
-    { id: OCC.A_FILTER_PENDING, task_id: TASK.A_FILTER, due_date: '2026-02-01 08:00:00', completed_at: null, completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd02' },
-    { id: OCC.A_VACUUM_DONE, task_id: TASK.A_VACUUM, due_date: '2026-01-10 09:00:00', completed_at: '2026-01-10 09:15:00', completed_by: LEGACY.OCC_COMPLETED_BY, operation_id: 'dddddddd-0007-4000-8000-0000000000dd03' },
-    { id: OCC.B_FILTER_DONE, task_id: TASK.B_FILTER, due_date: '2026-01-08 07:00:00', completed_at: '2026-01-08 07:20:00', completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd04' },
-    { id: OCC.B_FILTER_PENDING, task_id: TASK.B_FILTER, due_date: '2026-01-15 07:00:00', completed_at: null, completed_by: null, operation_id: 'dddddddd-0007-4000-8000-0000000000dd05' },
+    // R1-01 correction: operation IDs use the canonical OCC_OP map.
+    { id: OCC.A_FILTER_DONE, task_id: TASK.A_FILTER, due_date: '2026-01-05 08:00:00', completed_at: '2026-01-05 08:30:00', completed_by: null, operation_id: OCC_OP.A_FILTER_DONE },
+    { id: OCC.A_FILTER_PENDING, task_id: TASK.A_FILTER, due_date: '2026-02-01 08:00:00', completed_at: null, completed_by: null, operation_id: OCC_OP.A_FILTER_PENDING },
+    { id: OCC.A_VACUUM_DONE, task_id: TASK.A_VACUUM, due_date: '2026-01-10 09:00:00', completed_at: '2026-01-10 09:15:00', completed_by: LEGACY.OCC_COMPLETED_BY, operation_id: OCC_OP.A_VACUUM_DONE },
+    { id: OCC.B_FILTER_DONE, task_id: TASK.B_FILTER, due_date: '2026-01-08 07:00:00', completed_at: '2026-01-08 07:20:00', completed_by: null, operation_id: OCC_OP.B_FILTER_DONE },
+    { id: OCC.B_FILTER_PENDING, task_id: TASK.B_FILTER, due_date: '2026-01-15 07:00:00', completed_at: null, completed_by: null, operation_id: OCC_OP.B_FILTER_PENDING },
   ],
 
   shopping_lines: [
@@ -213,6 +267,30 @@ export const FIXTURE_ROW_COUNTS = Object.freeze({
   shopping_lines: 3,
   purchase_receipts: 1,
 });
+
+// --- Independent expected-ownership mapping (R1-04) ---------------------------
+// Derived ONLY from the deterministic fixture definitions (occurrence -> its
+// fixture task -> that task's household). The upgrade verification compares
+// actual database join results against this mapping; it is never derived from
+// the database results being verified.
+export const EXPECTED_TASK_IDS = Object.freeze(
+  FIXTURES.recurring_tasks.map((t) => t.id),
+);
+export const EXPECTED_BALANCE_IDS = Object.freeze(
+  FIXTURES.stock_balances.map((b) => b.id),
+);
+export const EXPECTED_OCCURRENCE_IDS = Object.freeze(
+  FIXTURES.task_occurrences.map((o) => o.id),
+);
+export const EXPECTED_OCCURRENCE_OWNERSHIP = Object.freeze(
+  Object.fromEntries(FIXTURES.task_occurrences.map((o) => {
+    const task = FIXTURES.recurring_tasks.find((t) => t.id === o.task_id);
+    return [
+      o.id,
+      Object.freeze({ taskId: o.task_id, householdId: task ? task.household_id : null }),
+    ];
+  })),
+);
 
 /**
  * Pure fixture integrity checks (no database involved). Returns an array of
@@ -248,6 +326,35 @@ export function checkFixtureIntegrity(fixtures = FIXTURES) {
   ];
   add('fixtures: operation IDs are unique across movements and occurrences',
     new Set(opIds).size === opIds.length);
+
+  // 3b. R1-01: every UUID-typed field matches the canonical 8-4-4-4-12
+  //     format; null values are only permitted for schema-NULLable UUID
+  //     columns. Covers primary keys, foreign keys, operation IDs,
+  //     completed_by, legacy UUID columns and nullable UUID references.
+  let malformedUuids = 0;
+  const malformedDetail = [];
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const uuidCols = UUID_COLUMNS[table] ?? [];
+    const nullable = new Set(NULLABLE_UUID_COLUMNS[table] ?? []);
+    for (const row of rowsOf(table)) {
+      for (const col of uuidCols) {
+        const value = row[col];
+        if (value === null || value === undefined) {
+          if (!nullable.has(col)) {
+            malformedUuids += 1;
+            malformedDetail.push(`${table}.${col} (null in a NOT NULL UUID column)`);
+          }
+          continue;
+        }
+        if (!isValidUuid(value)) {
+          malformedUuids += 1;
+          malformedDetail.push(`${table}.${col}=${String(value)}`);
+        }
+      }
+    }
+  }
+  add('fixtures: every UUID-typed field uses canonical 8-4-4-4-12 formatting',
+    malformedUuids === 0, malformedDetail.join('; '));
 
   const households = mapById('households');
   const locations = mapById('locations');
@@ -317,6 +424,22 @@ export function checkFixtureIntegrity(fixtures = FIXTURES) {
       return a && b && a.id !== b.id;
     }));
 
+  // 8b. Overlapping LOCATION names across households with distinct IDs
+  //     (assignment correction: products overlapped but location names did
+  //     not; one synthetic Household B location was renamed to create the
+  //     overlap without adding rows).
+  const locNameA = rowsOf('locations').filter((l) => l.household_id === HOUSEHOLD_A).map((l) => l.name);
+  const locNameB = rowsOf('locations').filter((l) => l.household_id === HOUSEHOLD_B).map((l) => l.name);
+  const locOverlap = locNameA.filter((n) => locNameB.includes(n));
+  add('fixtures: overlapping location names exist across households', locOverlap.length >= 1,
+    `overlap: ${locOverlap.join(', ') || '(none)'}`);
+  add('fixtures: overlapping location names have distinct IDs per household',
+    locOverlap.every((n) => {
+      const a = rowsOf('locations').find((l) => l.name === n && l.household_id === HOUSEHOLD_A);
+      const b = rowsOf('locations').find((l) => l.name === n && l.household_id === HOUSEHOLD_B);
+      return a && b && a.id !== b.id;
+    }));
+
   // 9. Occurrences reference existing tasks; both households represented;
   //    completed and pending occurrences exist for Household A.
   const badOccurrences = rowsOf('task_occurrences').filter((o) => !tasks.has(o.task_id));
@@ -326,6 +449,16 @@ export function checkFixtureIntegrity(fixtures = FIXTURES) {
   );
   add('fixtures: both households represented through occurrences',
     occHouseholds.has(HOUSEHOLD_A) && occHouseholds.has(HOUSEHOLD_B));
+  // 9b. Household consistency: every populated source_task_occurrence_id
+  //     resolves to an occurrence of the SAME household.
+  const occurrences = mapById('task_occurrences');
+  const badSourceOccurrences = rowsOf('shopping_lines').filter((l) => {
+    if (l.source_task_occurrence_id === null || l.source_task_occurrence_id === undefined) return false;
+    const occ = occurrences.get(l.source_task_occurrence_id);
+    return !occ || !tasks.has(occ.task_id) || tasks.get(occ.task_id).household_id !== l.household_id;
+  });
+  add('fixtures: shopping_lines.source_task_occurrence_id resolves within the same household',
+    badSourceOccurrences.length === 0);
   const occA = rowsOf('task_occurrences')
     .filter((o) => tasks.get(o.task_id)?.household_id === HOUSEHOLD_A);
   add('fixtures: Household A has completed and pending occurrences',

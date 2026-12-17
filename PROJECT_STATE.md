@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `c4d6fd7` — wip(stage2a): preserve maintenance and dashboard implementation
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP2B-1 — isolated existing-household upgrade verification workflow prepared (mock-only; complete, pending independent review). Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; R3 pending review.
+- **Current ticket:** Stage 2A.1B-WP2B-1-R1 — five independently identified WP2B-1 defects (R1-01…R1-05) corrected in the mock-only upgrade verification tooling; 96 mocked regression tests pass. Live upgrade run is WP2B-2, pending authorization. WP2A migration results and the R2 dedicated-client/explicit-false corrections accepted by independent review; WP2A-R3 pending review.
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -20,6 +20,7 @@
 | 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
 | 2026-12-16 | Stage 2A.1B-WP2A-R3 | **Complete, pending independent review** | CLI exit-status correction (R3-01) + falsy thrown/rejected handling (R3-02); `executeCommand` dispatch extraction; 45 mocked regression tests — all pass; mock-only, no database contacted |
 | 2026-12-17 | Stage 2A.1B-WP2B-1 | **Complete, pending independent review** | Isolated existing-household upgrade verification workflow prepared (mock-only): upgrade-target-guard (5435), deterministic two-household fixtures, upgrade runner with mandatory preconditions + baseline/upgrade/repeatability phases, safe-report redaction applied to WP2A runner; 73 mocked regression tests — all pass; no database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP2B-1-R1 | **Complete, pending independent review** | Five independently identified defects (R1-01…R1-05) corrected in the mock-only upgrade tooling: canonical fixture UUIDs + integrity checks, `VerificationGateError` mandatory stop before the repeatability migration, complete 71-column repeatability capture, reversal-safe LEFT JOIN ownership derivation with fixture-only expectations, strict additive-default verification with coverage enforcement; 96 mocked regression tests — all pass; no database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -538,3 +539,33 @@ WP2A-R3 **complete, pending independent review**. WP2B remains pending separate 
 
 - Mock-only: dedicated-client behaviour, real PostgreSQL 16 upgrade execution, the 5435→5432 host mapping (docker inspect) and real evidence generation remain for the authorized WP2B-2 live run.
 - WP2B-1 is **not** independently approved; this record documents self-verification only.
+
+---
+
+## Stage 2A.1B-WP2B-1-R1 — Fixture UUID validation + complete fail-closed verification
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `8426ff4`
+**Scope:** Correction of five independently identified defects (R1-01…R1-05) in the mock-only isolated upgrade verification tooling (`tools/migration-recovery/`). **MOCK-ONLY: no live database connections of any kind; no Docker commands; no real migrations executed; no evidence files written by tests.** The live upgrade run remains WP2B-2, pending separate authorization.
+
+### Defects corrected
+
+- **R1-01 — malformed fixture UUIDs.** Nine `stock_movements` IDs and five `task_occurrences.operation_id` values had 14-character final UUID groups (invalid 8-4-4-4-12 shape). Fixed in `fixtures.mjs`: canonical UUIDs throughout, new `UUID_PATTERN`/`isValidUuid()`/`UUID_COLUMNS`/`NULLABLE_UUID_COLUMNS` exports, `OCC_OP` map rewiring `operation_id`, and new integrity checks (canonical UUID formatting on every UUID field, `source_task_occurrence_id` same-household consistency, overlapping location names across households via renaming `LOC.B_SHED` `'Shed'` → `'Garage'` — row count preserved at 39). Malformed fixtures now fail before the first migrator invocation (regression-tested: invocation count 0, no fixture insertion).
+- **R1-02 — verification failures did not stop the workflow.** New `VerificationGateError`: any failed recorded check throws before the repeatability migration invocation; baseline history is revalidated via mandatory `baselineHistoryChecks` before candidate `0001` is applied. Regression tests assert actual migrator invocation counts/ordering for tampered history, changed original data, wrong thresholds, wrong history and failed ownership derivation (repeatability never invoked).
+- **R1-03 — incomplete repeatability comparison.** `captureAllRows` now captures all 71 application columns (63 baseline + 8 additive) on both sides of the repeatability invocation, `ORDER BY id`. Parameterised tests prove detection of changed interval, supply quantity, supply product/location, occurrence `household_id`, legacy field and history during the third invocation (exit 1 each), including the independently reproduced threshold 0→9 case.
+- **R1-04 — ownership derivation not reversal-safe.** `OWNERSHIP_DERIVATION_SQL` uses an explicit `LEFT JOIN`; ownership expectations are derived only from `FIXTURES` (never from queried rows), so premature backfill or a reversed derivation cannot self-verify; household scoping is exercised by the overlapping location names.
+- **R1-05 — lenient additive-default verification.** Strict integer equality (exactly the number or its canonical string; no `Number()` coercion), coverage enforcement via `EXPECTED_TASK_IDS`/`EXPECTED_BALANCE_IDS`/`EXPECTED_OCCURRENCE_IDS`/`EXPECTED_OCCURRENCE_OWNERSHIP`, and negative tests for null/missing/empty/wrong-type additive values and missing result rows.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **96/96 PASS, exit 0** (73 preserved — updated only where a signature changed — plus 23 new R1 tests).
+- `node --check` clean on all touched modules; `git diff --check` reports only the pre-existing `AGENTS.md` EOF blank line (pre-existing working-tree change, untouched).
+
+### Limitations / remaining
+
+- Mock-only: real PostgreSQL 16 upgrade execution, the container-internal identity check, the docker-inspect port mapping and real evidence generation remain for the authorized WP2B-2 live run.
+- Remaining R2 items not addressed here: credential protection hardening, evidence file detail, journal timestamp precision, catalog metadata coverage.
+- WP2B-1-R1 is **not** independently approved; this record documents self-verification only. Prior attempt history above is retained.
+
+### Status
+
+WP2B-1-R1 **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.

@@ -327,3 +327,68 @@ suppressed in tests; no evidence file is created or modified.
 container-internal identity check against a live target, the docker-inspect
 port mapping verification and real evidence generation remain for the
 authorized WP2B-2 assignment. WP2B-1 is not independently approved.
+
+## Stage 2A.1B-WP2B-1-R1 — Fixture UUID validation + complete fail-closed verification
+
+Independent review of the prepared WP2B-1 workflow identified five defects
+(R1-01…R1-05), corrected in this session (mock-only; no live database, no
+Docker commands):
+
+- **R1-01 — malformed fixture UUIDs.** Nine `stock_movements` IDs and five
+  `task_occurrences.operation_id` values had 14-character final UUID groups
+  (invalid 8-4-4-4-12 shape). `fixtures.mjs` now exports `UUID_PATTERN`,
+  `isValidUuid()`, `UUID_COLUMNS` and `NULLABLE_UUID_COLUMNS`; all UUID values
+  are canonicalised, `operation_id` is rewired through a new `OCC_OP` map, and
+  `checkFixtureIntegrity()` enforces canonical UUID formatting on every UUID
+  field, unique IDs, and `source_task_occurrence_id` same-household
+  consistency. Malformed fixtures now fail **before the first migrator
+  invocation** (regression-tested: invocation count 0, no fixture insertion).
+- **R1-02 — verification failures did not stop the workflow.** Any failed
+  recorded check now throws `VerificationGateError` **before** the
+  repeatability migration invocation; baseline history is revalidated through
+  the mandatory `baselineHistoryChecks` immediately before candidate `0001` is
+  applied. Regression tests assert the actual migrator invocation counts for
+  tampered history, changed original data, wrong thresholds, wrong history and
+  failed ownership derivation (repeatability never invoked; count 2).
+- **R1-03 — incomplete repeatability comparison.** The before/after capture
+  covered only the 63 original baseline columns. `captureAllRows` now captures
+  **all 71 application columns** (63 baseline + 8 additive from `0001`) on
+  both sides of the repeatability invocation, `ORDER BY id`. Parameterised
+  mutation tests prove detection of changed interval, supply quantity, supply
+  product/location, occurrence `household_id`, legacy field and history during
+  the third invocation (exit 1 in every case), including the independently
+  reproduced threshold 0→9 reproduction.
+- **R1-04 — ownership derivation not reversal-safe / household scoping not
+  exercised.** `OWNERSHIP_DERIVATION_SQL` now uses an explicit `LEFT JOIN`;
+  expectations for the ownership checks are derived **only** from `FIXTURES`
+  (never from queried rows), so a premature backfill or a reversed derivation
+  cannot self-verify. Fixtures now include overlapping location names across
+  households (`LOC.B_SHED` renamed `'Shed'` → `'Garage'`; row count preserved
+  at 39) so household scoping is exercised without vehicle-specific
+  application entities.
+- **R1-05 — lenient additive-default verification.** `checkRecurringTaskAdditiveDefaults`
+  and `checkStockBalanceThresholds` now use strict integer equality (exactly
+  the number or its canonical string — no `Number()` coercion), enforce
+  coverage of the expected ID sets (`EXPECTED_TASK_IDS`,
+  `EXPECTED_BALANCE_IDS`, `EXPECTED_OCCURRENCE_IDS`,
+  `EXPECTED_OCCURRENCE_OWNERSHIP`), and reject null/missing/empty/wrong-type
+  additive values and missing result rows (negative tests added).
+
+**Regression command and result (mock-only):**
+
+```powershell
+node --test tools/migration-recovery/tests/
+```
+
+**96/96 PASS, exit 0** — the 73 previously recorded tests are preserved
+(updated only where a signature changed), plus 23 new R1 tests: fixture UUID
+validity (canonical shape, malformed PK/FK/operation-ID detection,
+first-invocation block), mandatory-stop boundary (actual migrator invocation
+counts/ordering for five failure classes), complete repeatability (71-column
+capture, seven parameterised third-invocation mutations, threshold 0→9
+reproduction), and additive-default negative cases.
+
+**Remaining R2 items (not addressed here):** credential protection hardening,
+evidence file detail, journal timestamp precision, catalog metadata coverage.
+The live upgrade run remains **WP2B-2**, pending separate authorization;
+mock-only verification cannot substitute for real PostgreSQL 16 execution.

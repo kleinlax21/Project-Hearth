@@ -62,6 +62,14 @@ Prioritized backlog organized by stage.
     - Independent-review finding corrected in `run-verification.mjs`: error reporting now delegates to `safe-report.mjs` redaction (previously a synthetic connection error message exposed its credential-bearing URL)
     - 73 mocked regression tests (node:test) — 73/73 PASS (45 pre-existing preserved + 28 new in `tests/upgrade-verification.test.mjs`); mock-only assignment: no live database, no Docker commands, no real migrations, no evidence writes from tests
     - Live execution of the upgrade workflow against the disposable 5435 target remains **WP2B-2**, pending separate authorization
+- [x] **2A.1B-WP2B-1-R1** (2026-12-17) — Five independently identified WP2B-1 defects corrected (mock-only) — **COMPLETE, PENDING INDEPENDENT REVIEW**
+    - **R1-01** malformed fixture UUIDs (9 movement IDs, 5 occurrence operation IDs with 14-char final groups) canonicalised; `UUID_PATTERN`/`isValidUuid()`/`UUID_COLUMNS`/`NULLABLE_UUID_COLUMNS` exports; integrity checks for canonical UUID formatting, `source_task_occurrence_id` same-household consistency; overlapping location names across households (`LOC.B_SHED` renamed, row count preserved at 39); malformed fixtures fail before the first migrator invocation
+    - **R1-02** `VerificationGateError` mandatory stop: any failed recorded check throws before the repeatability migration invocation; baseline history revalidated before candidate 0001; regression tests assert actual migrator invocation counts for five failure classes
+    - **R1-03** complete repeatability comparison: `captureAllRows` captures all 71 columns (63 baseline + 8 additive) on both sides; parameterised third-invocation mutation tests (interval, supply quantity/product/location, occurrence `household_id`, legacy field, history) all detect and exit 1, including the threshold 0→9 reproduction
+    - **R1-04** ownership derivation reversal-safe: explicit `LEFT JOIN`; expectations derived only from `FIXTURES`, never from queried rows
+    - **R1-05** strict additive-default verification: exact integer equality (no `Number()` coercion), coverage enforcement via expected ID sets, negative tests for null/missing/empty/wrong-type values and missing rows
+    - 96 mocked regression tests (node:test) — 96/96 PASS, exit 0; mock-only: no live database, no Docker commands, no real migrations, no evidence writes
+    - Remaining R2 items: credential protection hardening, evidence file detail, journal timestamp precision, catalog metadata coverage
   - [ ] **2A.1B-WP2B-2** (future assignment) — Live upgrade verification against isolated 5435 target; remaining scenarios
   - Verify migration journal timestamp ordering between 0000 and 0001 (active-journal timestamp fix remains uncommitted in working tree by assignment instruction)
   - Confirm migration can execute sequentially on clean database

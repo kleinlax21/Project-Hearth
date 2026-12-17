@@ -26,6 +26,26 @@
  *   9. Repeatability: second full-directory migrate() run; data, schema
  *      and history must be unchanged.
  *
+ * R1 corrections (independent review of ce37df2 — WP2B-1-R1):
+ *   - R1-01: fixtures.mjs canonicalises every UUID value (8-4-4-4-12);
+ *     checkFixtureIntegrity validates EVERY UUID-typed fixture field and any
+ *     failure prevents the FIRST migrator invocation.
+ *   - R1-02: a mandatory verification boundary (VerificationGateError) sits
+ *     between post-upgrade verification and the repeatability migration
+ *     invocation; ANY failed recorded check prevents the third migrator call
+ *     and drives a non-zero CLI exit status. The baseline history hash and
+ *     timestamp are revalidated immediately before applying 0001.
+ *   - R1-03: the repeatability phase compares ALL application columns present
+ *     after 0001 (63 original + 8 additive = 71) via captureAllRows on BOTH
+ *     sides, with deterministic ordering and explicit column lists.
+ *   - R1-04: checkOwnershipDerivation compares actual join results against
+ *     the fixture-derived EXPECTED_OCCURRENCE_OWNERSHIP mapping (never
+ *     derived from the verified database results); the ownership query uses
+ *     LEFT JOIN so missing relationships stay observable.
+ *   - R1-05: strict additive-value validation — no Number(null) coercion,
+ *     missing properties are failures, and row-identity/coverage checks
+ *     prevent empty or incomplete result sets from passing vacuously.
+ *
  * The target URL is supplied exclusively via HEARTH_MIGRATION_UPGRADE_TEST_URL.
  * Credentials are never printed (safe-report.mjs redaction).
  *
@@ -63,6 +83,10 @@ import {
   FIXTURE_ROW_COUNTS,
   BASELINE_COLUMNS,
   checkFixtureIntegrity,
+  EXPECTED_OCCURRENCE_OWNERSHIP,
+  EXPECTED_TASK_IDS,
+  EXPECTED_BALANCE_IDS,
+  EXPECTED_OCCURRENCE_IDS,
   HOUSEHOLD_A,
   HOUSEHOLD_B,
 } from './fixtures.mjs';
@@ -98,6 +122,34 @@ export class MigrationArtifactError extends Error {
     this.name = 'MigrationArtifactError';
   }
 }
+
+/**
+ * R1-02 correction: the mandatory verification boundary between post-upgrade
+ * verification and the repeatability migration invocation. ANY failed recorded
+ * verification check throws this error, which prevents the third migrator
+ * invocation and drives a non-zero CLI exit status.
+ */
+export class VerificationGateError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'VerificationGateError';
+  }
+}
+
+/**
+ * The eight columns added by candidate 0001 (verified against the preserved
+ * tools/migration-recovery/migrations/0001_additive_stage2a.sql). Together
+ * with the 63 baseline columns this yields the 71-column post-upgrade shape
+ * compared by the repeatability phase.
+ */
+export const ADDITIVE_COLUMNS = Object.freeze({
+  recurring_tasks: Object.freeze([
+    'interval_days', 'start_mode', 'start_date',
+    'supply_product_id', 'supply_location_id', 'supply_quantity',
+  ]),
+  stock_balances: Object.freeze(['threshold']),
+  task_occurrences: Object.freeze(['household_id']),
+});
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
@@ -230,7 +282,7 @@ const INDEXES_SQL =
 const OWNERSHIP_DERIVATION_SQL =
   `SELECT o.id AS occurrence_id, o.task_id, o.household_id AS occurrence_household_id, ` +
   `t.household_id AS task_household_id FROM task_occurrences o ` +
-  `JOIN recurring_tasks t ON o.task_id = t.id ORDER BY o.id`;
+  `LEFT JOIN recurring_tasks t ON o.task_id = t.id ORDER BY o.id`;
 
 // ---------------------------------------------------------------------------
 // Mandatory safety preconditions (fail-closed)
@@ -297,16 +349,9 @@ export async function baselineHistoryChecks(client) {
 export async function baselineUpgradeAbsentChecks(client) {
   const columns = (await client.query(COLUMNS_SQL)).rows;
   const history = (await client.query(HISTORY_SQL)).rows;
-  const newColumnNames = [
-    'recurring_tasks.interval_days',
-    'recurring_tasks.start_mode',
-    'recurring_tasks.start_date',
-    'recurring_tasks.supply_product_id',
-    'recurring_tasks.supply_location_id',
-    'recurring_tasks.supply_quantity',
-    'stock_balances.threshold',
-    'task_occurrences.household_id',
-  ];
+  // Derived from the preserved 0001 SQL via ADDITIVE_COLUMNS (single source).
+  const newColumnNames = FIXTURE_INSERT_ORDER.flatMap((table) =>
+    (ADDITIVE_COLUMNS[table] ?? []).map((column) => `${table}.${column}`));
   const present = newColumnNames.filter((name) => {
     const [table, column] = name.split('.');
     return columns.some((c) => c.table_name === table && c.column_name === column);
@@ -396,6 +441,24 @@ export async function captureOriginalRows(client) {
 }
 
 /**
+ * R1-03 correction: capture EVERY application column present after 0001 —
+ * the 63 baseline columns plus the 8 additive 0001 columns (71 total), with
+ * deterministic ordering (ORDER BY id) and explicit consistent column
+ * representations. Used for BOTH sides of the repeatability comparison so
+ * missing, added or changed columns, records or values are all detected.
+ */
+export async function captureAllRows(client) {
+  const captured = {};
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const cols = [...BASELINE_COLUMNS[table], ...(ADDITIVE_COLUMNS[table] ?? [])];
+    const sql = `SELECT ${cols.map((c) => `"${c}"`).join(', ')} FROM ${table} ORDER BY "id"`;
+    const res = await client.query(sql);
+    captured[table] = res.rows.map((row) => normalizeRow(row, cols));
+  }
+  return captured;
+}
+
+/**
  * Compare before/after captures of the nine application tables.
  * Detects missing rows, added rows and changed values per table, keyed on
  * the stable explicit 'id' first column.
@@ -424,71 +487,216 @@ export function compareCaptured(before, after) {
 
 // ---------------------------------------------------------------------------
 // Pure post-upgrade verification logic (testable without a database)
+//
+// R1-05 correction: these checks are STRICT. Number(null) coercion is never
+// used; a value is accepted only when it exactly equals the expected integer
+// or its canonical string representation (the actual node-postgres driver
+// representation for integer columns). A MISSING property is never accepted
+// as SQL NULL, and every projection validates the expected row identities and
+// coverage so empty or incomplete result sets cannot pass vacuously.
 // ---------------------------------------------------------------------------
 
-/**
- * task_occurrences.household_id must be NULL for every existing occurrence
- * after 0001 — no arbitrary default, no premature backfill.
- */
-export function checkOccurrenceHouseholdIdsNull(rows) {
-  return rows.map((r) => ({
-    label: `task_occurrences.household_id remains NULL (occurrence ${r.id ?? r.occurrence_id})`,
-    ok: r.household_id === null || r.household_id === undefined,
-    detail: r.household_id === null ? '' : `premature backfill detected: ${String(r.household_id)}`,
-  }));
+function hasOwn(row, prop) {
+  return Object.prototype.hasOwnProperty.call(row, prop);
+}
+
+/** Strict integer equality: only the exact number or its canonical string form. */
+function isExactInt(value, expected) {
+  return value === expected || value === String(expected);
+}
+
+/** Coverage: exact expected row identities, no missing/unexpected/duplicate rows. */
+function coverageCheck(label, rows, expectedIds) {
+  const byId = new Map();
+  let duplicates = 0;
+  for (const r of rows) {
+    const key = String(r.id ?? r.occurrence_id ?? '');
+    if (byId.has(key)) duplicates += 1;
+    else byId.set(key, r);
+  }
+  const expectedSet = new Set(expectedIds.map(String));
+  const missing = expectedIds.map(String).filter((id) => !byId.has(id));
+  const unexpected = [...byId.keys()].filter((id) => !expectedSet.has(id));
+  return {
+    label,
+    ok: missing.length === 0 && unexpected.length === 0 && duplicates === 0,
+    detail: `rows=${rows.length} unique=${byId.size} missing=${missing.length} unexpected=${unexpected.length} duplicates=${duplicates}`,
+  };
 }
 
 /**
- * Ownership derivation: each occurrence's expected future household is
- * independently derivable through task_id -> recurring_tasks.household_id,
- * and both fixture households must be represented.
+ * task_occurrences.household_id must be SQL NULL for every existing occurrence
+ * after 0001 — no arbitrary default, no premature backfill. R1-05 correction:
+ * a MISSING household_id property is a FAILURE (not accepted as NULL), and the
+ * expected fixture occurrence identities must all be present exactly once.
  */
-export function checkOwnershipDerivation(joinRows) {
+export function checkOccurrenceHouseholdIdsNull(rows, expectedIds = EXPECTED_OCCURRENCE_IDS) {
   const results = [];
-  const allNonNull = joinRows.every((r) => r.task_household_id !== null && r.task_household_id !== undefined);
+  const coverage = coverageCheck(
+    'task_occurrences coverage: every fixture occurrence present exactly once',
+    rows, expectedIds);
+  results.push({ label: coverage.label, ok: coverage.ok, detail: coverage.detail });
+  for (const r of rows) {
+    const id = String(r.id ?? r.occurrence_id);
+    const present = hasOwn(r, 'household_id');
+    results.push({
+      label: `task_occurrences.household_id remains SQL NULL (occurrence ${id})`,
+      ok: present && r.household_id === null,
+      detail: present
+        ? (r.household_id === null ? '' : `premature backfill detected: ${String(r.household_id)}`)
+        : 'household_id property missing from the result row',
+    });
+  }
+  return results;
+}
+
+/**
+ * R1-04 correction — EXACT household ownership. The expected mapping
+ * (occurrence ID -> { taskId, householdId }) is derived independently from the
+ * deterministic fixture definitions (fixtures.mjs EXPECTED_OCCURRENCE_OWNERSHIP),
+ * NEVER from the database results being verified. Detects incorrect, reversed,
+ * missing, duplicate or unexpected occurrences; incorrect task association;
+ * null derived households; unknown household IDs; and non-null
+ * occurrence_household_id (premature backfill).
+ *
+ * @param {Array<{occurrence_id?: string, id?: string, task_id?: string, occurrence_household_id?: unknown, task_household_id?: unknown}>} joinRows
+ * @param {Record<string, {taskId: string, householdId: string|null}>} [expected]
+ */
+export function checkOwnershipDerivation(joinRows, expected = EXPECTED_OCCURRENCE_OWNERSHIP) {
+  const results = [];
+  const expectedIds = Object.keys(expected);
+  const actualById = new Map();
+  let duplicates = 0;
+  for (const r of joinRows) {
+    const key = String(r.occurrence_id ?? r.id ?? '');
+    if (actualById.has(key)) duplicates += 1;
+    else actualById.set(key, r);
+  }
+  const expectedSet = new Set(expectedIds);
+  const missing = expectedIds.filter((id) => !actualById.has(id));
+  const unexpected = [...actualById.keys()].filter((id) => !expectedSet.has(id));
   results.push({
-    label: 'ownership derivation: every occurrence task has a non-null household',
-    ok: allNonNull && joinRows.length > 0,
-    detail: joinRows.length === 0 ? 'no occurrence rows' : '',
+    label: 'ownership: every fixture occurrence appears exactly once (no missing, duplicate or unexpected rows)',
+    ok: missing.length === 0 && unexpected.length === 0 && duplicates === 0,
+    detail: `missing=${missing.length} unexpected=${unexpected.length} duplicates=${duplicates}`,
   });
-  const distinct = new Set(joinRows.map((r) => r.task_household_id));
+
+  const wrongTask = [];
+  const wrongHousehold = [];
+  const nullDerived = [];
+  const unknownHousehold = [];
+  const nonNullOccurrenceHousehold = [];
+  const knownHouseholds = new Set([HOUSEHOLD_A, HOUSEHOLD_B]);
+  const representedHouseholds = new Set();
+  for (const [id, r] of actualById) {
+    const exp = expected[id];
+    if (!exp) continue;
+    representedHouseholds.add(r.task_household_id);
+    if (!hasOwn(r, 'task_id') || String(r.task_id) !== String(exp.taskId)) wrongTask.push(id);
+    if (!hasOwn(r, 'task_household_id') || r.task_household_id !== exp.householdId) {
+      wrongHousehold.push(id);
+    }
+    if (!hasOwn(r, 'task_household_id') || r.task_household_id === null || r.task_household_id === undefined) {
+      nullDerived.push(id);
+    }
+    if (hasOwn(r, 'task_household_id') && r.task_household_id !== null && r.task_household_id !== undefined
+      && !knownHouseholds.has(r.task_household_id)) {
+      unknownHousehold.push(id);
+    }
+    if (!hasOwn(r, 'occurrence_household_id') || r.occurrence_household_id !== null) {
+      nonNullOccurrenceHousehold.push(id);
+    }
+  }
+  results.push({
+    label: 'ownership: every occurrence task association matches the fixture-derived expectation',
+    ok: wrongTask.length === 0,
+    detail: wrongTask.length ? `wrong task association: ${wrongTask.join(', ')}` : '',
+  });
+  results.push({
+    label: 'ownership: every occurrence derived household matches the fixture-derived expectation (reversal-safe)',
+    ok: wrongHousehold.length === 0,
+    detail: wrongHousehold.length ? `wrong household: ${wrongHousehold.join(', ')}` : '',
+  });
+  results.push({
+    label: 'ownership: no null or missing derived household values',
+    ok: nullDerived.length === 0,
+    detail: nullDerived.length ? `null derived household: ${nullDerived.join(', ')}` : '',
+  });
+  results.push({
+    label: 'ownership: no unknown household IDs',
+    ok: unknownHousehold.length === 0,
+    detail: unknownHousehold.length ? `unknown household: ${unknownHousehold.join(', ')}` : '',
+  });
+  results.push({
+    label: 'ownership: every occurrence household_id column remains SQL NULL (no backfill)',
+    ok: nonNullOccurrenceHousehold.length === 0,
+    detail: nonNullOccurrenceHousehold.length
+      ? `premature backfill detected: ${nonNullOccurrenceHousehold.join(', ')}` : '',
+  });
   results.push({
     label: 'ownership derivation: both synthetic households represented',
-    ok: distinct.has(HOUSEHOLD_A) && distinct.has(HOUSEHOLD_B),
-    detail: `distinct task households: ${[...distinct].join(', ') || '(none)'}`,
+    ok: representedHouseholds.has(HOUSEHOLD_A) && representedHouseholds.has(HOUSEHOLD_B),
+    detail: `distinct task households: ${[...representedHouseholds].map(String).join(', ') || '(none)'}`,
   });
   return results;
 }
 
 /**
  * Existing recurring_tasks rows must carry the additive 0001 defaults:
- * interval_days=1, start_mode='date', start_date NULL, supply_product_id NULL,
- * supply_location_id NULL, supply_quantity=1.
+ * interval_days=1, start_mode='date', start_date SQL NULL,
+ * supply_product_id SQL NULL, supply_location_id SQL NULL, supply_quantity=1.
+ * R1-05 correction: strict exact-value matching (no Number() coercion —
+ * null, '', booleans and unexpected types fail), every expected field must be
+ * PRESENT on every row, and the expected fixture task identities must all be
+ * present exactly once.
  */
-export function checkRecurringTaskAdditiveDefaults(rows) {
-  return rows.map((r) => ({
-    label: `recurring_tasks ${r.id}: additive defaults applied to existing row`,
-    ok:
-      Number(r.interval_days) === 1 &&
-      r.start_mode === 'date' &&
-      (r.start_date === null || r.start_date === undefined) &&
-      (r.supply_product_id === null || r.supply_product_id === undefined) &&
-      (r.supply_location_id === null || r.supply_location_id === undefined) &&
-      Number(r.supply_quantity) === 1,
-    detail:
-      `interval_days=${r.interval_days} start_mode=${r.start_mode} ` +
-      `start_date=${r.start_date} supply_product_id=${r.supply_product_id} ` +
-      `supply_location_id=${r.supply_location_id} supply_quantity=${r.supply_quantity}`,
-  }));
+export function checkRecurringTaskAdditiveDefaults(rows, expectedIds = EXPECTED_TASK_IDS) {
+  const results = [];
+  const coverage = coverageCheck(
+    'recurring_tasks coverage: every fixture task present exactly once',
+    rows, expectedIds);
+  results.push({ label: coverage.label, ok: coverage.ok, detail: coverage.detail });
+  for (const r of rows) {
+    const id = String(r.id);
+    const intervalOk = isExactInt(r.interval_days, 1);
+    const modeOk = hasOwn(r, 'start_mode') && r.start_mode === 'date';
+    const startDateOk = hasOwn(r, 'start_date') && r.start_date === null;
+    const supplyProductOk = hasOwn(r, 'supply_product_id') && r.supply_product_id === null;
+    const supplyLocationOk = hasOwn(r, 'supply_location_id') && r.supply_location_id === null;
+    const supplyQtyOk = isExactInt(r.supply_quantity, 1);
+    results.push({
+      label: `recurring_tasks ${id}: additive defaults applied to existing row`,
+      ok: intervalOk && modeOk && startDateOk && supplyProductOk && supplyLocationOk && supplyQtyOk,
+      detail:
+        `interval_days=${String(r.interval_days)} start_mode=${String(r.start_mode)} ` +
+        `start_date=${String(r.start_date)} supply_product_id=${String(r.supply_product_id)} ` +
+        `supply_location_id=${String(r.supply_location_id)} supply_quantity=${String(r.supply_quantity)}`,
+    });
+  }
+  return results;
 }
 
-/** stock_balances.threshold must be 0 for every existing balance row. */
-export function checkStockBalanceThresholds(rows) {
-  return rows.map((r) => ({
-    label: `stock_balances ${r.id}: threshold defaults to 0`,
-    ok: Number(r.threshold) === 0,
-    detail: `threshold=${r.threshold}`,
-  }));
+/**
+ * stock_balances.threshold must be exactly 0 for every existing balance row.
+ * R1-05 correction: Number(null) coercion removed — a null, missing, empty
+ * or wrongly-typed threshold fails; the expected fixture balance identities
+ * must all be present exactly once.
+ */
+export function checkStockBalanceThresholds(rows, expectedIds = EXPECTED_BALANCE_IDS) {
+  const results = [];
+  const coverage = coverageCheck(
+    'stock_balances coverage: every fixture balance present exactly once',
+    rows, expectedIds);
+  results.push({ label: coverage.label, ok: coverage.ok, detail: coverage.detail });
+  for (const r of rows) {
+    const id = String(r.id);
+    results.push({
+      label: `stock_balances ${id}: threshold defaults to 0`,
+      ok: isExactInt(r.threshold, 0),
+      detail: `threshold=${String(r.threshold)}`,
+    });
+  }
+  return results;
 }
 
 /** Migration history after the upgrade: exactly two correct ordered entries. */
@@ -594,6 +802,12 @@ const seams = {
   poolFactory: createUpgradePool,
   evidenceDir: EVIDENCE_DIR,
   prepareBaselineDir: defaultPrepareBaselineDir,
+  // Production default: the real installed Drizzle migrator. Regression tests
+  // inject narrow controlled fault-injection wrappers through this seam.
+  migrateFn: (db, config) => migrate(db, config),
+  // Production default: the deterministic fixture dataset. Tests may inject
+  // corrupted variants to prove fail-closed behaviour BEFORE any migration.
+  fixtures: FIXTURES,
 };
 
 export function configureSeams(overrides) {
@@ -604,6 +818,8 @@ export function resetSeams() {
   seams.poolFactory = createUpgradePool;
   seams.evidenceDir = EVIDENCE_DIR;
   seams.prepareBaselineDir = defaultPrepareBaselineDir;
+  seams.migrateFn = (db, config) => migrate(db, config);
+  seams.fixtures = FIXTURES;
 }
 
 function requireUpgradeTargetUrl() {
@@ -665,7 +881,10 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
   verifyMigrationArtifactHashes();
 
   // Fixture integrity is validated BEFORE any fixture insertion or upgrade.
-  const integrity = checkFixtureIntegrity();
+  // R1-01 correction: checkFixtureIntegrity now also validates every UUID-typed
+  // fixture field against the canonical 8-4-4-4-12 format, so malformed fixture
+  // data prevents the FIRST migrator invocation.
+  const integrity = checkFixtureIntegrity(seams.fixtures);
   recordPureResults(integrity);
   const failedIntegrity = integrity.filter((r) => !r.ok);
   if (failedIntegrity.length > 0) {
@@ -689,9 +908,9 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     const before = await captureOriginalRows(client);
 
     // --- Phase 4: upgrade — candidate 0001 via the installed Drizzle migrator
-    const preUpgradeHistory = (await client.query(HISTORY_SQL)).rows;
-    mandatoryCheck('precondition: baseline history is exactly 1 entry before upgrade',
-      preUpgradeHistory.length === 1, `found ${preUpgradeHistory.length}`);
+    // R1-02 correction: revalidate the ACTUAL baseline history hash and
+    // timestamp (not just the record count) immediately before applying 0001.
+    await baselineHistoryChecks(client);
     await migrateFn(drizzle(client), { migrationsFolder: MIGRATIONS_DIR });
 
     // --- Phase 5: verification --------------------------------------------
@@ -728,11 +947,27 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     recordPureResults(checkCatalogCounts(snap));
     recordPureResults(checkHistoryAfterUpgrade(snap.history));
 
+    // --- R1-02 MANDATORY verification boundary ------------------------------
+    // ANY failed recorded verification check (original-data preservation,
+    // missing/added rows, additive defaults, occurrence household NULLness,
+    // ownership derivation, catalog shape, migration history) prevents the
+    // repeatability migration invocation and drives a non-zero CLI exit status.
+    const failedAfterUpgrade = getCheckResults().filter((r) => !r.ok);
+    if (failedAfterUpgrade.length > 0) {
+      throw new VerificationGateError(
+        `post-upgrade verification failed (${failedAfterUpgrade.length} check(s)); ` +
+        `repeatability migration was NOT invoked: ${failedAfterUpgrade.map((r) => r.label).join('; ')}`,
+      );
+    }
+
     // --- Phase 6: repeatability pass --------------------------------------
-    const dataBeforeRepeat = await captureOriginalRows(client);
+    // R1-03 correction: BOTH sides of the data comparison capture EVERY
+    // application column present after 0001 (63 original + 8 additive = 71),
+    // so changed additive values (e.g. stock_balances.threshold) are detected.
+    const dataBeforeRepeat = await captureAllRows(client);
     const schemaBefore = await snapshot(client);
     await migrateFn(drizzle(client), { migrationsFolder: MIGRATIONS_DIR });
-    const dataAfterRepeat = await captureOriginalRows(client);
+    const dataAfterRepeat = await captureAllRows(client);
     const schemaAfter = await snapshot(client);
 
     check('repeatability: second migrate() run leaves application data unchanged',
@@ -829,7 +1064,7 @@ async function scenarioUpgradeAll() {
     console.log(`Target: ${describeUpgradeTarget(process.env.HEARTH_MIGRATION_UPGRADE_TEST_URL)}`);
     const { comparisons } = await coreUpgradeScenario({
       client,
-      migrateFn: (db, config) => migrate(db, config),
+      migrateFn: seams.migrateFn,
     });
     const failed = checkResults.filter((r) => !r.ok);
     writeEvidence('wp2b-upgrade-verification.json', {

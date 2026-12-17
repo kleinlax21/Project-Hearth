@@ -31,10 +31,13 @@ import {
   prepareBaselineMigrationDirectory,
   APPROVED_MIGRATION_HASHES,
   MigrationArtifactError,
+  VerificationGateError,
   withUpgradeClient,
   normalizeValue,
   normalizeRow,
   compareCaptured,
+  captureAllRows,
+  ADDITIVE_COLUMNS,
   checkOccurrenceHouseholdIdsNull,
   checkOwnershipDerivation,
   checkRecurringTaskAdditiveDefaults,
@@ -48,9 +51,22 @@ import {
   FIXTURE_INSERT_ORDER,
   FIXTURE_ROW_COUNTS,
   BASELINE_COLUMNS,
+  UUID_COLUMNS,
+  NULLABLE_UUID_COLUMNS,
+  UUID_PATTERN,
+  isValidUuid,
+  MOV,
+  OCC_OP,
+  EXPECTED_OCCURRENCE_OWNERSHIP,
+  EXPECTED_TASK_IDS,
+  EXPECTED_BALANCE_IDS,
+  EXPECTED_OCCURRENCE_IDS,
+  LOC,
+  PROD,
   HOUSEHOLD_A,
   HOUSEHOLD_B,
 } from '../fixtures.mjs';
+import { migrate as realMigrate } from 'drizzle-orm/node-postgres/migrator';
 import { validateUpgradeTarget } from '../upgrade-target-guard.mjs';
 import {
   EXPECTED_TABLES,
@@ -178,6 +194,7 @@ function upgradeMock(options = {}) {
     seedHistory = [],
     seedHistoryTable = false,
     failInsertTable = null,
+    corruptOwnership = null,
   } = options;
 
   const state = {
@@ -258,8 +275,11 @@ function upgradeMock(options = {}) {
         const m = lower.match(/from ([a-z_]+)/);
         return { rows: [{ count: (state.rows[m[1]] ?? []).length }] };
       }
-      // Ownership derivation JOIN (occurrences -> tasks).
-      if (lower.includes('from task_occurrences o')) {
+      // Ownership derivation JOIN (occurrences -> tasks). LEFT JOIN semantics:
+      // an occurrence whose task is missing yields a null task_household_id.
+      // NOTE: match the LEFT JOIN explicitly — a loose 'from task_occurrences o'
+      // substring would also capture 'from task_occurrences order by id'.
+      if (lower.includes('from task_occurrences o left join')) {
         const occ = state.rows.task_occurrences ?? [];
         const tasks = state.rows.recurring_tasks ?? [];
         const rows = occ.map((o) => {
@@ -271,6 +291,14 @@ function upgradeMock(options = {}) {
             task_household_id: t?.household_id ?? null,
           };
         });
+        // R1-04 negative-test fault injection: systematically reverse every
+        // Household A <-> Household B assignment.
+        if (corruptOwnership === 'reverse') {
+          for (const r of rows) {
+            if (r.task_household_id === HOUSEHOLD_A) r.task_household_id = HOUSEHOLD_B;
+            else if (r.task_household_id === HOUSEHOLD_B) r.task_household_id = HOUSEHOLD_A;
+          }
+        }
         return { rows };
       }
       // Migration DDL executed by the real migrator.
@@ -539,28 +567,91 @@ test('compareCaptured detects missing, added and changed rows', () => {
 });
 
 test('checkOccurrenceHouseholdIdsNull flags premature backfill', () => {
-  const ok = checkOccurrenceHouseholdIdsNull([
-    { id: 'o1', household_id: null },
-    { id: 'o2', household_id: null },
-  ]);
+  const ok = checkOccurrenceHouseholdIdsNull(
+    [{ id: 'o1', household_id: null }, { id: 'o2', household_id: null }],
+    ['o1', 'o2']);
   assert.ok(ok.every((r) => r.ok));
-  const bad = checkOccurrenceHouseholdIdsNull([{ id: 'o1', household_id: HOUSEHOLD_A }]);
-  assert.equal(bad[0].ok, false);
-  assert.match(bad[0].detail, /premature backfill/);
+  const bad = checkOccurrenceHouseholdIdsNull(
+    [{ id: 'o1', household_id: HOUSEHOLD_A }], ['o1']);
+  assert.ok(bad.some((r) => !r.ok && /premature backfill/.test(r.detail)));
 });
 
-test('checkOwnershipDerivation requires both synthetic households', () => {
-  const rows = [
-    { occurrence_id: 'o1', task_id: 't1', occurrence_household_id: null, task_household_id: HOUSEHOLD_A },
-    { occurrence_id: 'o2', task_id: 't2', occurrence_household_id: null, task_household_id: HOUSEHOLD_B },
-  ];
-  assert.ok(checkOwnershipDerivation(rows).every((r) => r.ok));
+test('R1-05: checkOccurrenceHouseholdIdsNull rejects missing household_id properties and empty sets', () => {
+  // A MISSING household_id property must NOT be accepted as SQL NULL.
+  const missing = checkOccurrenceHouseholdIdsNull([{ id: 'o1' }], ['o1']);
+  assert.ok(missing.some((r) => !r.ok && /missing from the result row/.test(r.detail)));
+  // An empty result set must not pass vacuously (coverage check fails).
+  const empty = checkOccurrenceHouseholdIdsNull([], ['o1']);
+  assert.ok(empty.some((r) => !r.ok));
+  // An incomplete set (missing expected identity) fails coverage.
+  const incomplete = checkOccurrenceHouseholdIdsNull(
+    [{ id: 'o1', household_id: null }], ['o1', 'o2']);
+  assert.ok(incomplete.some((r) => !r.ok));
+});
 
-  const oneHousehold = checkOwnershipDerivation([rows[0]]);
-  assert.equal(oneHousehold.find((r) => r.label.includes('both synthetic households')).ok, false);
+test('checkOwnershipDerivation enforces exact fixture-derived ownership (R1-04)', () => {
+  // Correct mapping derived independently from the fixture definitions.
+  const correct = Object.entries(EXPECTED_OCCURRENCE_OWNERSHIP).map(([occId, exp]) => ({
+    occurrence_id: occId,
+    task_id: exp.taskId,
+    occurrence_household_id: null,
+    task_household_id: exp.householdId,
+  }));
+  assert.ok(checkOwnershipDerivation(correct).every((r) => r.ok),
+    `correct mapping must pass: ${checkOwnershipDerivation(correct).filter((r) => !r.ok).map((r) => r.label).join('; ')}`);
 
+  // R1-04: a SYSTEMATIC reversal of Household A <-> Household B must FAIL,
+  // even though both household IDs remain represented.
+  const reversed = correct.map((r) => ({
+    ...r,
+    task_household_id: r.task_household_id === HOUSEHOLD_A ? HOUSEHOLD_B : HOUSEHOLD_A,
+  }));
+  const reversedResults = checkOwnershipDerivation(reversed);
+  assert.ok(reversedResults.some((r) => !r.ok), 'systematic reversal must be detected');
+  assert.ok(reversedResults.some((r) => !r.ok && r.label.includes('reversal-safe')));
+
+  // Missing occurrence, duplicate occurrence, unexpected occurrence, unknown
+  // household ID, null derived household and premature backfill are all detected.
+  const missingOcc = checkOwnershipDerivation(correct.slice(1));
+  assert.ok(missingOcc.some((r) => !r.ok && r.label.includes('exactly once')));
+  const duplicateOcc = checkOwnershipDerivation([...correct, correct[0]]);
+  assert.ok(duplicateOcc.some((r) => !r.ok && r.label.includes('exactly once')));
+  const unexpectedOcc = checkOwnershipDerivation([
+    ...correct,
+    { occurrence_id: 'unexpected-occ', task_id: 't-x', occurrence_household_id: null, task_household_id: HOUSEHOLD_A },
+  ]);
+  assert.ok(unexpectedOcc.some((r) => !r.ok && r.label.includes('exactly once')));
+  const unknownHousehold = checkOwnershipDerivation(
+    correct.map((r, i) => (i === 0 ? { ...r, task_household_id: 'cccccccc-0000-4000-8000-0000000000cc' } : r)),
+  );
+  assert.ok(unknownHousehold.some((r) => !r.ok && r.label.includes('unknown household')));
+  const nullDerived = checkOwnershipDerivation(
+    correct.map((r, i) => (i === 0 ? { ...r, task_household_id: null } : r)),
+  );
+  assert.ok(nullDerived.some((r) => !r.ok && r.label.includes('null or missing derived household')));
+  const backfilled = checkOwnershipDerivation(
+    correct.map((r, i) => (i === 0 ? { ...r, occurrence_household_id: HOUSEHOLD_A } : r)),
+  );
+  assert.ok(backfilled.some((r) => !r.ok && r.label.includes('remains SQL NULL')),
+    'premature backfill of occurrence_household_id must be detected');
   const empty = checkOwnershipDerivation([]);
-  assert.ok(empty.every((r) => !r.ok));
+  assert.ok(empty.some((r) => !r.ok));
+});
+
+test('EXPECTED_OCCURRENCE_OWNERSHIP is fixture-consistent and household-complete', () => {
+  const entries = Object.entries(EXPECTED_OCCURRENCE_OWNERSHIP);
+  assert.equal(entries.length, FIXTURE_ROW_COUNTS.task_occurrences);
+  const tasksById = new Map(FIXTURES.recurring_tasks.map((t) => [t.id, t]));
+  for (const [occId, exp] of entries) {
+    const task = tasksById.get(exp.taskId);
+    assert.ok(task, `occurrence ${occId} must reference a fixture task`);
+    assert.equal(exp.householdId, task.household_id);
+  }
+  const households = new Set(entries.map(([, exp]) => exp.householdId));
+  assert.ok(households.has(HOUSEHOLD_A) && households.has(HOUSEHOLD_B));
+  assert.deepEqual([...EXPECTED_OCCURRENCE_IDS].sort(), Object.keys(EXPECTED_OCCURRENCE_OWNERSHIP).sort());
+  assert.deepEqual([...EXPECTED_TASK_IDS].sort(), FIXTURES.recurring_tasks.map((t) => t.id).sort());
+  assert.deepEqual([...EXPECTED_BALANCE_IDS].sort(), FIXTURES.stock_balances.map((b) => b.id).sort());
 });
 
 test('checkRecurringTaskAdditiveDefaults enforces the 0001 defaults', () => {
@@ -568,15 +659,54 @@ test('checkRecurringTaskAdditiveDefaults enforces the 0001 defaults', () => {
     id: 't1', interval_days: 1, start_mode: 'date', start_date: null,
     supply_product_id: null, supply_location_id: null, supply_quantity: 1,
   };
-  assert.ok(checkRecurringTaskAdditiveDefaults([good]).every((r) => r.ok));
+  assert.ok(checkRecurringTaskAdditiveDefaults([good], ['t1']).every((r) => r.ok));
+  // The actual node-postgres driver returns integer columns as strings; both
+  // representations are accepted exactly.
+  const goodString = { ...good, interval_days: '1', supply_quantity: '1' };
+  assert.ok(checkRecurringTaskAdditiveDefaults([goodString], ['t1']).every((r) => r.ok));
 
   const bad = { ...good, interval_days: 7, start_mode: 'immediate' };
-  assert.equal(checkRecurringTaskAdditiveDefaults([bad])[0].ok, false);
+  assert.ok(checkRecurringTaskAdditiveDefaults([bad], ['t1']).some((r) => !r.ok));
+});
+
+test('R1-05: checkRecurringTaskAdditiveDefaults rejects null/missing/empty/wrong-type values and empty sets', () => {
+  const base = {
+    id: 't1', interval_days: 1, start_mode: 'date', start_date: null,
+    supply_product_id: null, supply_location_id: null, supply_quantity: 1,
+  };
+  // interval_days = null must NOT be accepted (Number(null) coercion removed).
+  assert.ok(checkRecurringTaskAdditiveDefaults(
+    [{ ...base, interval_days: null }], ['t1']).some((r) => !r.ok));
+  // Missing required/nullable additive properties must fail.
+  const { start_date, supply_product_id, ...missingFields } = base;
+  assert.ok(checkRecurringTaskAdditiveDefaults([missingFields], ['t1']).some((r) => !r.ok));
+  // Empty strings and unexpected types must not silently pass.
+  assert.ok(checkRecurringTaskAdditiveDefaults(
+    [{ ...base, interval_days: '', supply_quantity: '' }], ['t1']).some((r) => !r.ok));
+  assert.ok(checkRecurringTaskAdditiveDefaults(
+    [{ ...base, interval_days: true, supply_quantity: ['1'] }], ['t1']).some((r) => !r.ok));
+  // An empty result set must not pass vacuously.
+  assert.ok(checkRecurringTaskAdditiveDefaults([], ['t1']).some((r) => !r.ok));
+  // An incomplete set fails coverage.
+  assert.ok(checkRecurringTaskAdditiveDefaults([base], ['t1', 't2']).some((r) => !r.ok));
 });
 
 test('checkStockBalanceThresholds requires threshold 0 on existing rows', () => {
-  assert.ok(checkStockBalanceThresholds([{ id: 'b1', threshold: 0 }, { id: 'b2', threshold: '0' }]).every((r) => r.ok));
-  assert.equal(checkStockBalanceThresholds([{ id: 'b1', threshold: 5 }])[0].ok, false);
+  assert.ok(checkStockBalanceThresholds(
+    [{ id: 'b1', threshold: 0 }, { id: 'b2', threshold: '0' }], ['b1', 'b2']).every((r) => r.ok));
+  assert.ok(checkStockBalanceThresholds([{ id: 'b1', threshold: 5 }], ['b1']).some((r) => !r.ok));
+});
+
+test('R1-05: checkStockBalanceThresholds rejects null/missing/empty threshold and empty sets', () => {
+  // threshold = null must fail — Number(null) === 0 coercion is gone.
+  assert.ok(checkStockBalanceThresholds([{ id: 'b1', threshold: null }], ['b1']).some((r) => !r.ok));
+  // A missing threshold property must fail.
+  assert.ok(checkStockBalanceThresholds([{ id: 'b1' }], ['b1']).some((r) => !r.ok));
+  // Empty strings and unexpected types must not silently pass.
+  assert.ok(checkStockBalanceThresholds([{ id: 'b1', threshold: '' }], ['b1']).some((r) => !r.ok));
+  assert.ok(checkStockBalanceThresholds([{ id: 'b1', threshold: true }], ['b1']).some((r) => !r.ok));
+  // An empty result set must not pass vacuously.
+  assert.ok(checkStockBalanceThresholds([], ['b1']).some((r) => !r.ok));
 });
 
 test('checkHistoryAfterUpgrade validates count, ordering and hashes', () => {
@@ -863,4 +993,341 @@ test('executeUpgradeCommand preflight succeeds on the correct identity', async (
   useMocks(bad);
   const captureBad = captureConsole();
   assert.equal(await captureBad.run(() => executeUpgradeCommand('preflight')), 1);
+});
+
+// ---------------------------------------------------------------------------
+// R1-01 — Fixture UUID validity (canonical 8-4-4-4-12 formatting)
+// ---------------------------------------------------------------------------
+
+test('R1-01: every production fixture UUID value is canonical and integrity validates every UUID field', () => {
+  const results = checkFixtureIntegrity();
+  const uuidCheck = results.find((r) => r.label.includes('canonical 8-4-4-4-12'));
+  assert.ok(uuidCheck, 'a UUID-format integrity check must run');
+  assert.ok(uuidCheck.ok);
+
+  // Every UUID-typed fixture field is canonical, or null only where the
+  // preserved 0000 schema declares the column NULLable.
+  for (const table of FIXTURE_INSERT_ORDER) {
+    for (const row of FIXTURES[table]) {
+      for (const col of UUID_COLUMNS[table]) {
+        const value = row[col];
+        if (value === null || value === undefined) {
+          assert.ok((NULLABLE_UUID_COLUMNS[table] ?? []).includes(col),
+            `${table}.${col} is null but not schema-NULLable`);
+        } else {
+          assert.ok(isValidUuid(value), `${table}.${col} malformed: ${String(value)}`);
+        }
+      }
+    }
+  }
+  // The previously malformed families (9 movement IDs, 5 occurrence operation
+  // IDs) now have exactly 12-character final UUID groups.
+  for (const value of Object.values(MOV)) {
+    assert.ok(isValidUuid(value));
+    assert.equal(value.split('-')[4].length, 12);
+  }
+  for (const value of Object.values(OCC_OP)) {
+    assert.ok(isValidUuid(value));
+    assert.equal(value.split('-')[4].length, 12);
+  }
+  // The canonical pattern rejects the previously shipped malformed shape.
+  assert.ok(!UUID_PATTERN.test('aaaaaaaa-0006-4000-8000-0000000000a601'));
+});
+
+test('R1-01: checkFixtureIntegrity detects invalid UUIDs in primary key, foreign key and operation ID fields', () => {
+  const malformed = 'aaaaaaaa-0006-4000-8000-0000000000a601'; // 14-char final group
+  const corruptedPk = JSON.parse(JSON.stringify(FIXTURES));
+  corruptedPk.stock_movements[0].id = malformed;
+  assert.ok(checkFixtureIntegrity(corruptedPk).some((r) => !r.ok && r.label.includes('canonical')),
+    'an invalid primary-key UUID must be detected');
+
+  const corruptedFk = JSON.parse(JSON.stringify(FIXTURES));
+  corruptedFk.stock_movements[0].household_id = malformed;
+  assert.ok(checkFixtureIntegrity(corruptedFk).some((r) => !r.ok && r.label.includes('canonical')),
+    'an invalid foreign-key UUID must be detected');
+
+  const corruptedOp = JSON.parse(JSON.stringify(FIXTURES));
+  corruptedOp.task_occurrences[0].operation_id = malformed;
+  corruptedOp.stock_movements[0].operation_id = malformed;
+  assert.ok(checkFixtureIntegrity(corruptedOp).some((r) => !r.ok && r.label.includes('canonical')),
+    'an invalid operation-ID UUID must be detected');
+
+  const duplicatedPk = JSON.parse(JSON.stringify(FIXTURES));
+  duplicatedPk.products[1].id = duplicatedPk.products[0].id;
+  assert.ok(checkFixtureIntegrity(duplicatedPk).some((r) => !r.ok && r.label.includes('ids are unique')),
+    'duplicate primary keys must be detected');
+
+  const duplicatedOp = JSON.parse(JSON.stringify(FIXTURES));
+  duplicatedOp.task_occurrences[1].operation_id = duplicatedOp.task_occurrences[0].operation_id;
+  assert.ok(checkFixtureIntegrity(duplicatedOp).some((r) => !r.ok && r.label.includes('operation IDs are unique')),
+    'duplicate operation IDs must be detected');
+});
+
+test('R1-01: malformed fixture UUIDs prevent the FIRST migrator invocation', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const corrupted = JSON.parse(JSON.stringify(FIXTURES));
+  corrupted.stock_movements[0].id = 'aaaaaaaa-0006-4000-8000-0000000000a601';
+  configureSeams({ fixtures: corrupted });
+  let migrateCalls = 0;
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({
+        client: harness.mock.client,
+        migrateFn: async () => { migrateCalls += 1; },
+      }),
+      /fixture integrity/,
+    );
+  });
+  assert.equal(migrateCalls, 0, 'malformed fixtures must prevent the first migrator invocation');
+  assert.ok(!harness.mock.state.queries.some((q) => {
+    const m = q.toLowerCase().trim().match(/^insert into "?([a-z_]+)/);
+    return m && FIXTURE_INSERT_ORDER.includes(m[1]);
+  }), 'no fixture insertion may occur');
+});
+
+test('R1-01: overlapping location names exist across households and the 39-row dataset is preserved', () => {
+  const results = checkFixtureIntegrity();
+  const locOverlap = results.filter((r) => r.label.includes('overlapping location names'));
+  assert.ok(locOverlap.length >= 1 && locOverlap.every((r) => r.ok),
+    `location overlap checks: ${JSON.stringify(locOverlap)}`);
+  // The dataset still totals 39 rows (the overlap was created by renaming one
+  // synthetic location, not by adding rows).
+  const total = FIXTURE_INSERT_ORDER.reduce((sum, t) => sum + FIXTURES[t].length, 0);
+  assert.equal(total, 39);
+  // The existing truck hierarchy is retained.
+  const byId = new Map(FIXTURES.locations.map((l) => [l.id, l]));
+  assert.equal(byId.get(LOC.A_TRUCK_DRAWER).parent_id, LOC.A_TRUCK);
+  assert.equal(byId.get(LOC.A_TRUCK).parent_id, LOC.A_GARAGE);
+  // No vehicle-specific application entities were introduced: locations remain
+  // exactly the six synthetic rows.
+  assert.equal(FIXTURES.locations.length, FIXTURE_ROW_COUNTS.locations);
+});
+
+// ---------------------------------------------------------------------------
+// R1-02 — Mandatory verification boundary: a failed post-upgrade check
+// prevents the repeatability migration invocation. Actual migrator invocation
+// counts and ordering are asserted in every case.
+// ---------------------------------------------------------------------------
+
+function isGateError(err) {
+  return !!err && err.name === 'VerificationGateError';
+}
+
+test('R1-02: tampered baseline history prevents fixture insertion and the upgrade', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const calls = [];
+  const migrateFn = async (db, config) => {
+    calls.push(config.migrationsFolder);
+    const result = await realMigrate(db, config);
+    if (calls.length === 1) {
+      // Tamper with the recorded baseline history hash after the baseline phase.
+      harness.mock.state.history[0].hash = 'deadbeef';
+    }
+    return result;
+  };
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({ client: harness.mock.client, migrateFn }),
+      (err) => err instanceof Error && /history/i.test(err.message),
+    );
+  });
+  assert.equal(calls.length, 1, 'only the baseline migration invocation may run');
+  assert.ok(!harness.mock.state.queries.some((q) => {
+    const m = q.toLowerCase().trim().match(/^insert into "?([a-z_]+)/);
+    return m && FIXTURE_INSERT_ORDER.includes(m[1]);
+  }), 'fixture insertion must never occur after a failed baseline verification');
+});
+
+test('R1-02: changed original data prevents the repeatability migration invocation', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const calls = [];
+  const migrateFn = async (db, config) => {
+    calls.push(config.migrationsFolder);
+    const result = await realMigrate(db, config);
+    if (calls.length === 2) {
+      // Change an original (baseline) column after the upgrade was applied.
+      harness.mock.state.rows.stock_balances[0].quantity = 99;
+    }
+    return result;
+  };
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({ client: harness.mock.client, migrateFn }),
+      isGateError,
+    );
+  });
+  assert.equal(calls.length, 2, 'baseline + upgrade ran; repeatability must NOT be invoked');
+  assert.equal(calls[0] !== calls[1], true, 'baseline used the isolated directory; upgrade used the full directory');
+});
+
+test('R1-02: incorrect threshold prevents the repeatability migration invocation', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const calls = [];
+  const migrateFn = async (db, config) => {
+    calls.push(config.migrationsFolder);
+    const result = await realMigrate(db, config);
+    if (calls.length === 2) {
+      // Codex's independent reproduction: inject threshold=9 after the upgrade.
+      for (const row of harness.mock.state.rows.stock_balances) row.threshold = '9';
+    }
+    return result;
+  };
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({ client: harness.mock.client, migrateFn }),
+      isGateError,
+    );
+  });
+  assert.equal(calls.length, 2, 'repeatability must not be invoked when threshold verification fails');
+  assert.ok(failedChecks().some((r) => r.label.includes('threshold defaults to 0')),
+    'the failed threshold checks must be recorded');
+});
+
+test('R1-02: incorrect migration history prevents the repeatability migration invocation', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const calls = [];
+  const migrateFn = async (db, config) => {
+    calls.push(config.migrationsFolder);
+    const result = await realMigrate(db, config);
+    if (calls.length === 2) {
+      // Tamper with a recorded history timestamp after the upgrade.
+      harness.mock.state.history[1].created_at = '999';
+    }
+    return result;
+  };
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({ client: harness.mock.client, migrateFn }),
+      isGateError,
+    );
+  });
+  assert.equal(calls.length, 2, 'repeatability must not be invoked when history verification fails');
+  assert.ok(failedChecks().some((r) => r.label.startsWith('history:')),
+    'the failed history checks must be recorded');
+});
+
+test('R1-02: failed ownership derivation prevents the repeatability migration invocation', async () => {
+  const harness = upgradeHarness({ corruptOwnership: 'reverse' });
+  useMocks(harness);
+  const calls = [];
+  const migrateFn = async (db, config) => {
+    calls.push(config.migrationsFolder);
+    return realMigrate(db, config);
+  };
+  const capture = captureConsole();
+  await capture.run(async () => {
+    await assert.rejects(
+      () => coreUpgradeScenario({ client: harness.mock.client, migrateFn }),
+      isGateError,
+    );
+  });
+  assert.equal(calls.length, 2, 'repeatability must not be invoked when ownership verification fails');
+  assert.ok(failedChecks().some((r) => r.label.includes('reversal-safe')),
+    'the failed ownership checks must be recorded');
+});
+
+// ---------------------------------------------------------------------------
+// R1-03 — Complete repeatability: every application column present after 0001
+// (63 original + 8 additive = 71) is captured and compared on BOTH sides of
+// the repeatability migration invocation.
+// ---------------------------------------------------------------------------
+
+test('R1-03: ADDITIVE_COLUMNS matches the preserved 0001 SQL and totals 71 columns', () => {
+  const sql = fs.readFileSync(path.join(MIGRATIONS, '0001_additive_stage2a.sql'), 'utf8');
+  const parsed = {};
+  const re = /ALTER TABLE "([a-z_]+)" ADD COLUMN "([a-z_]+)"/g;
+  let m;
+  while ((m = re.exec(sql)) !== null) {
+    (parsed[m[1]] ??= []).push(m[2]);
+  }
+  assert.deepEqual(Object.keys(parsed).sort(), Object.keys(ADDITIVE_COLUMNS).sort(),
+    'the additive column map must cover exactly the tables altered by 0001');
+  for (const table of Object.keys(ADDITIVE_COLUMNS)) {
+    assert.deepEqual([...parsed[table]].sort(), [...ADDITIVE_COLUMNS[table]].sort(),
+      `additive columns for ${table} must match the preserved 0001 SQL`);
+  }
+  // 63 original + 8 additive = 71 total application columns.
+  const total = FIXTURE_INSERT_ORDER.reduce(
+    (sum, t) => sum + BASELINE_COLUMNS[t].length + (ADDITIVE_COLUMNS[t]?.length ?? 0), 0);
+  assert.equal(total, 71);
+});
+
+test('R1-03: captureAllRows returns every post-upgrade column for every row', async () => {
+  const harness = upgradeHarness();
+  useMocks(harness);
+  const capture = captureConsole();
+  await capture.run(() => coreUpgradeScenario({
+    client: harness.mock.client,
+    migrateFn: (db, config) => realMigrate(db, config),
+  }));
+  const all = await captureAllRows(harness.mock.client);
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const width = BASELINE_COLUMNS[table].length + (ADDITIVE_COLUMNS[table]?.length ?? 0);
+    assert.equal(all[table].length, FIXTURE_ROW_COUNTS[table]);
+    for (const row of all[table]) assert.equal(row.length, width);
+  }
+  // The additive threshold projection is present and strict ('0').
+  const thresholdIdx = BASELINE_COLUMNS.stock_balances.length;
+  for (const row of all.stock_balances) assert.equal(row[thresholdIdx], '0');
+});
+
+function runAllWithRepeatMutation(mutate) {
+  const harness = upgradeHarness();
+  let migrateCalls = 0;
+  configureSeams({
+    poolFactory: () => harness.pool,
+    evidenceDir: null,
+    migrateFn: async (db, config) => {
+      migrateCalls += 1;
+      const result = await realMigrate(db, config);
+      if (migrateCalls === 3) mutate(harness);
+      return result;
+    },
+  });
+  const capture = captureConsole();
+  return capture.run(async () => {
+    const exitCode = await executeUpgradeCommand('all');
+    return { exitCode, migrateCalls, lines: capture.lines };
+  });
+}
+
+const repeatMutations = [
+  ['changed maintenance interval', (h) => { h.mock.state.rows.recurring_tasks[0].interval_days = '7'; }],
+  ['changed supply quantity', (h) => { h.mock.state.rows.recurring_tasks[0].supply_quantity = '9'; }],
+  ['changed supply product', (h) => { h.mock.state.rows.recurring_tasks[0].supply_product_id = PROD.A_FILTER; }],
+  ['changed supply location', (h) => { h.mock.state.rows.recurring_tasks[0].supply_location_id = LOC.A_PANTRY; }],
+  ['changed occurrence household_id', (h) => { h.mock.state.rows.task_occurrences[0].household_id = HOUSEHOLD_A; }],
+  ['changed original legacy field', (h) => { h.mock.state.rows.recurring_tasks[0].name = 'Tampered'; }],
+  ['changed migration history', (h) => { h.mock.state.history[1].created_at = '999'; }],
+];
+for (const [label, mutate] of repeatMutations) {
+  test(`R1-03: CLI 'all' detects ${label} during the third migrator invocation (exit 1)`, async () => {
+    const { exitCode, migrateCalls } = await runAllWithRepeatMutation(mutate);
+    assert.equal(exitCode, 1, 'the complete repeatability comparison must detect the change');
+    assert.equal(migrateCalls, 3, 'repeatability did run; the failure is detected by the comparison');
+  });
+}
+
+test('R1-03: Codex threshold reproduction — threshold 0 before repeat, 9 during repeat, overall FAIL and exit 1', async () => {
+  // Before repeat: threshold=0 (phase-5 verification passes). During the third
+  // migrator invocation the simulated threshold becomes 9. Expected: overall
+  // FAIL and exit 1.
+  const { exitCode, migrateCalls, lines } = await runAllWithRepeatMutation((h) => {
+    for (const row of h.mock.state.rows.stock_balances) row.threshold = '9';
+  });
+  assert.equal(exitCode, 1);
+  assert.equal(migrateCalls, 3);
+  assert.ok(lines.some((l) => l.includes('RESULT: FAIL')));
+  assert.ok(lines.some((l) => l.startsWith('FAIL') && l.includes('repeatability')),
+    'the repeatability data comparison check must be recorded as FAIL');
 });
