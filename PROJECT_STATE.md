@@ -6,7 +6,7 @@
 - **Most recent verified commit:** `251ccc2` — fix(stage2a): prevent false PASS evidence and preserve structured verification results (WP2B-1-R2B-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP3A-R1 — correct PostgreSQL locking syntax in candidate 0002 (finding WP3A-R1-01): invalid mixed-mode comma-separated LOCK split into two valid statements; five-statement candidate; 165/165 regression tests; SQL-only correction; awaits Codex independent re-review. WP3A was partially accepted by Codex independent review of `d32148e`; WP2B-2 live upgrade verification approved by Codex independent review (approval communicated by Robert, 2026-12-17).
+- **Current ticket:** Stage 2A.1B-WP3B — LIVE verification of the isolated household ownership backfill: **COMPLETE (live verification PASS, self-verified)** — 247 checks passed, 0 failed against the single authorized isolated target `hearth-migration-backfill-test` (127.0.0.1:5436); evidence PASS; 184/184 regression tests; awaits Codex independent review. WP3A-R1 (five-statement candidate, corrected hash `10df8433…73495`) remains awaiting Codex independent re-review; WP4 (final constraints: `task_occurrences.household_id` NOT NULL + occurrence household FK) pending separate authorization.
 - **Last updated:** 2026-12-17
 
 ## Work Log
@@ -16,8 +16,12 @@
 | 2026-12-16 | Stage 0 | Verified | Read-only preflight complete |
 | 2026-12-16 | T001-T008 | Verified | Stage 1 complete — all gates passed |
 | 2026-12-16 | Stage 2A.0 | **Complete** | Recovery and checkpoint — two commits preserved |
-| 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |\n| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
-| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |\n| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |\n| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |\n| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
+| 2026-12-16 | Stage 2A.1A | **Complete** | Database isolation and config tests — this assignment |
+| 2026-12-16 | Stage 2A.1B | **Complete** | Policy updates (assignment restrictions, SESSION HEALTH removal); migration repair and tests — interrupted for handoff |
+| 2026-12-16 | Stage 2A.1B-WP1 | **Complete (candidate only)** | Isolated additive migration generation under Option C — candidate 0001 generated in `tools/migration-recovery/`; NO database execution; pending independent review |
+| 2026-12-16 | Stage 2A.1B-WP2A | **Verified, pending independent review** | Isolated database verification against disposable `hearth-migration-test` (127.0.0.1:5434): Scenario D target protection 14/14 PASS; Scenario A fresh install 24/24 PASS; Scenario C repeatability 8/8 PASS |
+| 2026-12-16 | Stage 2A.1B-WP2A-R1 | **Complete, pending independent review** | Fail-closed control-flow correction in verification runner; 15 mocked regression tests (node:test) — all pass; no database contacted |
+| 2026-12-16 | Stage 2A.1B-WP2A-R2 | **Complete — accepted by independent review** | Dedicated PoolClient checkout for mutating scenarios (identity/preconditions/migration/inspection on one connection; pool ended after release); `runCombined` honors explicit false; 23 mocked regression tests — all pass; no database contacted |
 | 2026-12-16 | Stage 2A.1B-WP2A-R3 | **Complete, pending independent review** | CLI exit-status correction (R3-01) + falsy thrown/rejected handling (R3-02); `executeCommand` dispatch extraction; 45 mocked regression tests — all pass; mock-only, no database contacted |
 | 2026-12-17 | Stage 2A.1B-WP2B-1 | **Complete, pending independent review** | Isolated existing-household upgrade verification workflow prepared (mock-only): upgrade-target-guard (5435), deterministic two-household fixtures, upgrade runner with mandatory preconditions + baseline/upgrade/repeatability phases, safe-report redaction applied to WP2A runner; 73 mocked regression tests — all pass; no database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP2B-1-R1 | **Complete — APPROVED by Codex independent review (commit `9c187b9`)** | Five independently identified defects (R1-01…R1-05) corrected in the mock-only upgrade tooling: canonical fixture UUIDs + integrity checks, `VerificationGateError` mandatory stop before the repeatability migration, complete 71-column repeatability capture, reversal-safe LEFT JOIN ownership derivation with fixture-only expectations, strict additive-default verification with coverage enforcement; 96 mocked regression tests — all pass; no database contacted, no Docker commands |
@@ -26,6 +30,7 @@
 | 2026-12-17 | Stage 2A.1B-WP2B-2 | **Complete — live verification PASS, pending independent review** | LIVE isolated upgrade verification executed ONCE against the authorized `hearth-migration-upgrade-test` target (127.0.0.1:5435): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0; evidence saved `evidence-wp2b/2026-12-17T16-57-10-412Z-c15e489bd248/evidence.json` (PASS); post-run regression 151/151 with evidence hashes unchanged; container and database preserved for review |
 | 2026-12-17 | Stage 2A.1B-WP3A | **Complete — candidate prepared, statically verified, pending independent review** | Isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill only) generated via `generate --custom` in `tools/migration-recovery/wp3/`; 4 breakpoint-separated statements (table locks; prerequisite gates; NULL-only backfill; postcondition gates); no BEGIN/COMMIT (single Drizzle migrator transaction); 163/163 regression tests; no live database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP3A-R1 | **Complete — locking syntax corrected, awaiting independent re-review** | Codex independently reviewed `d32148e`: WP3A partially accepted; one blocking defect WP3A-R1-01 (invalid mixed-mode comma-separated `LOCK TABLE` — PostgreSQL applies ONE lock mode per comma-separated table list). Corrected candidate SQL to five breakpoint-separated statements (two separate locks preserving acquisition order; prerequisite; backfill; postcondition); SQL-only change — journal/snapshots/predecessors/active app files untouched; candidate hash `530575fb…32a8e` → `10df8433…73495`; focused 14/14, complete suite 165/165 PASS exit 0; no live database contacted, no Docker commands |
+| 2026-12-17 | Stage 2A.1B-WP3B | **Complete — live verification PASS, pending independent review** | LIVE isolated backfill verification executed ONCE against the authorized `hearth-migration-backfill-test` (127.0.0.1:5436): target protection 26/26; `all` 247 checks passed, 0 failed, exit 0; scenarios A–G exactly as specified (A 0; B 5; C 3/2; D 0/5; E P0001; F rollback restored; G constraints documented); concurrency locks SQLSTATE 55P03; permanent 0002 application; repeatability no-op; evidence `evidence-wp3/2026-12-17T19-57-46-314Z-af449649bf32/evidence.json` (PASS); post-run suite 184/184; container and database preserved for review |
 
 ## Policy Updates
 
@@ -128,7 +133,7 @@
 
 ## Blockers
 
-- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — approved by Codex independent review (approval communicated by Robert, 2026-12-17).** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history. WP3A was partially accepted by Codex independent review of `d32148e`; the single blocking finding WP3A-R1-01 (invalid mixed-mode comma-separated LOCK syntax) is corrected in WP3A-R1 (five-statement candidate, 165/165 tests, SQL-only change) and awaits independent re-review; WP3B live verification requires separate authorization.
+- **Stage 2A.1B:** **WP2B-2 LIVE UPGRADE VERIFICATION COMPLETE — approved by Codex independent review (approval communicated by Robert, 2026-12-17).** Codex approved `251ccc2` (R2B-R1) and authorized the controlled live workflow. Executed exclusively against the authorized disposable target `hearth-migration-upgrade-test` (127.0.0.1:5435, `hearth_migration_upgrade_test`, user `hearth_upgrade_test`, fresh anonymous volume): preflight 5/5; `all` 134 checks passed, 0 failed, exit 0, evidence saved PASS; post-run regression 151/151 with evidence hashes unchanged; protected targets 5432/5433/5434 untouched. Known deferred limitation: single-character passwords can redact ordinary matching characters in recorded string values (observation A); this run used a 64-hex-character password and independently verified the persisted hashes. Earlier handoff below retains original attempt history. WP3A was partially accepted by Codex independent review of `d32148e`; the single blocking finding WP3A-R1-01 (invalid mixed-mode comma-separated LOCK syntax) is corrected in WP3A-R1 (five-statement candidate, 165/165 tests, SQL-only change) and awaits independent re-review. WP3B live verification was subsequently authorized and completed (247 checks passed, 0 failed, evidence PASS — see the Stage 2A.1B-WP3B section below): the target is now populated by design and the runner's fail-closed empty-database precondition correctly refuses any re-run (populated targets are never reset); WP4 remains pending separate authorization.
 - **Stage 2A.1C:** Active household selection uses arbitrary first record — needs explicit server-side selection
 - **Web tests:** No test files yet for the frontend. Could add Vitest tests for InventoryList error/retry behavior.
 
@@ -817,3 +822,57 @@ Under the actual Stage 1 schema some prerequisite failure modes may already be p
 ### Status
 
 - WP3A-R1 correction complete and statically verified; NOT independently approved; awaits Codex independent re-review. No live execution. WP3B not started; requires separate authorization.
+---
+
+## Stage 2A.1B-WP3B — LIVE verification of the isolated household ownership backfill (executed)
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `e225726`
+**Scope:** Live verification of candidate `0002_backfill_task_occurrence_households` (data-only backfill of `task_occurrences.household_id`) against ONE new isolated PostgreSQL 16 target on loopback port 5436: rollback-controlled scenarios A–G, concurrency lock verification, permanent application, repeatability, run-scoped evidence and a local commit. No active application schema/migrations touched; no dependency changes; protected targets 5432/5433/5434/5435 untouched; no deletion/reset/teardown.
+
+### Authorized target and isolation (verified before any mutation)
+
+- Compose project `hearth-migration-backfill-test` (`docker-compose.migration-backfill-test.yml`): explicit project name, `postgres:16-alpine`, loopback-only `127.0.0.1:5436 -> 5432/tcp`, credentials exclusively via mandatory `HEARTH_MIGRATION_BACKFILL_TEST_PASSWORD` (`:?` fail-fast, no fallback), healthcheck.
+- Target identity: database `hearth_migration_backfill_test`, user `hearth_backfill_test`, PostgreSQL 16.16; fresh anonymous volume; dedicated network `hearth-migration-backfill-test_default`; filtered inspection only (never dumped `Config.Env`).
+- Pre-mutation preconditions: approved artifact hashes matched (`0000` = `7191e76b…e55a37`, `0001` = `49f21b66…0760a38`, candidate `0002` = `10df8433…73495`); isolated journal `when` values strictly increasing (1797448172558 < 1797457735859 < 1797527721411); WP2B live-evidence SHA-256 `edc2d65f…db485c` re-verified; port 5436 free; no pre-existing project/container/volume.
+
+### Credential handling
+
+- Fresh cryptographically random 32-byte (64-hex) password generated in-process. Environment variables do not persist between terminal invocations, so the secret was generated and consumed within single controlled processes; the runner registers encoded and decoded-once credential variants in the redactor, and zero credential material appears in recorded evidence. The credential exists only inside the container environment.
+- Post-run verification re-derived the credential by filtered extraction of the container's `POSTGRES_PASSWORD` (value never displayed), mirroring the WP2B-2 pattern.
+
+### Tooling created
+
+- `tools/migration-recovery/wp3/backfill-target-guard.mjs` — fail-closed configuration validation: exactly `127.0.0.1:5436`, database `hearth_migration_backfill_test`, user `hearth_backfill_test`, non-empty password, no query params/fragments; rejects non-loopback hosts and every other port/user/database (cross-guard rejections regression-tested). Validation only — never connects.
+- `tools/migration-recovery/wp3/run-backfill-verification.mjs` — runner with subcommands `target-protection` (26-check rejection matrix, config-validation only, zero filesystem mutation), `preflight` (read-only identity + mandatory empty-database guard), `all`. Mandatory identity/empty-database/history preconditions on one dedicated physical client; approved-hash + WP2B-evidence verification; predecessor-only (0000+0001) migration via the installed Drizzle migrator; scenarios A–G; concurrency lock exercise (SQLSTATE 55P03); permanent 0002 application with column-level before/after diff; catalog structural invariance; repeatability; `VerificationGateError` gate; run-scoped evidence (`Wp3EvidenceRun`, dedicated `evidence-wp3/` root).
+- `docker-compose.migration-backfill-test.yml` — isolated target definition (loopback-only 5436).
+- `tools/migration-recovery/tests/wp3-backfill.test.mjs` — 19 mocked regression tests; complete focused suite 184/184 PASS (165 preserved + 19).
+- `.gitignore` — narrow rule `/tools/migration-recovery/evidence-wp3/`.
+
+### Live results (executed once)
+
+- Pre-run: 184/184 regression tests; target protection 26/26 PASS (exit 0, zero filesystem mutation); port 5436 free; no project/container/volume conflicts.
+- `all`: **247 checks passed, 0 failed, RESULT: PASS, exit 0**; all 11 planned stages reached; stderr empty; evidence `tools/migration-recovery/evidence-wp3/2026-12-17T19-57-46-314Z-af449649bf32/evidence.json` (status PASS; 247 recorded checks).
+- Scenarios (rollback-controlled; each restores the complete 71-column baseline and the two-entry history):
+  - A (empty occurrence dataset): success; updated=0, pre_populated=0; occurrence count unchanged (no records deleted to manufacture emptiness).
+  - B (all five unresolved): updated=5, pre_populated=0; expected three/two household distribution; rollback restored the five NULL values.
+  - C (mixed existing ownership): updated=3, pre_populated=2; pre-populated matching ownership counted, not rewritten.
+  - D (all occurrences already correct): updated=0, pre_populated=5; no unnecessary rewrites.
+  - E (conflicting non-null ownership): prerequisite block raised the specific ownership-conflict exception (SQLSTATE P0001); no silent repair; history stayed at two entries.
+  - F (rollback after successful update): ownership changed inside the transaction (updated=5); explicit rollback restored the complete original dataset — ownership changes are transactional.
+  - G (existing constraints): read-only catalog inspection documented the enforcing Stage 1 constraints (`task_occurrences`→`recurring_tasks` FK prevents orphans; `recurring_tasks`→`households` FK prevents missing authoritative households; `recurring_tasks.household_id` NOT NULL prevents NULL authoritative households). No constraint was disabled, removed or weakened; impossible states documented, not manufactured.
+- Concurrency locks: connection A held the two actual candidate LOCK statements; connection B (independently identity-validated) read successfully while writes to both locked tables were blocked under bounded `lock_timeout` with the expected SQLSTATE 55P03; locks released via rollback; baseline unchanged.
+- Permanent phase: candidate 0002 applied via the installed Drizzle migrator; history 3 entries with approved hashes; all five occurrences acquired authoritative ownership; column-level before/after diff confined to `task_occurrences.household_id`; catalog structural invariance verified; repeatability: second `migrate()` run applied nothing (data/schema/history identical).
+
+### Post-run behavior (fail-closed contract confirmed)
+
+- The target is now populated by design. Post-run `preflight` correctly REFUSES it: identity checks 4/4 pass, the mandatory empty-database guard fails closed (exit 1) — populated targets are never reset. This is the intended protection, not a regression.
+- Post-run regression: 184/184 PASS, exit 0; preserved evidence locations untouched.
+
+### Preservation
+
+- Container `hearth-migration-backfill-test` left running (healthy) with database and anonymous volume preserved for Codex independent review; no teardown, deletion, reset or `down` performed; destructive removal requires separate explicit product-owner approval.
+- Evidence preserved at `tools/migration-recovery/evidence-wp3/2026-12-17T19-57-46-314Z-af449649bf32/evidence.json` (gitignored root).
+
+### Status
+
+- WP3B live verification PASS (self-verified); NOT independently approved; awaits Codex independent review. WP4 (final constraints: `task_occurrences.household_id` NOT NULL + occurrence household FK) remains pending separate authorization.

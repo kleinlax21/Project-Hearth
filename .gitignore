@@ -56,6 +56,7 @@ coverage/
 # Hearth-specific
 Hearth-Master-Directive.md
 /tools/migration-recovery/evidence-wp2b/
+/tools/migration-recovery/evidence-wp3/
 
 # Local settings, credentials and verification output
 .env.*

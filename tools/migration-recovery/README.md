@@ -844,3 +844,40 @@ Codex independently reviewed `d32148e` and **partially accepted** WP3A (accepted
 ## WP3B plan clarification (Stage 1 constraints)
 
 Under the actual Stage 1 schema some prerequisite failure modes may already be prevented: orphan occurrences and missing household relationships by `task_occurrences_task_id_recurring_tasks_id_fk` / `recurring_tasks_household_id_households_id_fk`, and a NULL authoritative task household by `recurring_tasks.household_id NOT NULL`. Where an invalid state cannot exist under the actual schema, WP3B must verify and document the enforcing constraint; it must NOT weaken, disable or drop constraints to manufacture invalid records. The conflicting non-null occurrence household scenario remains independently testable before WP4 (`task_occurrences.household_id` is nullable and unconstrained until WP4) and must still be covered.
+---
+
+# Stage 2A.1B-WP3B — LIVE isolated PostgreSQL backfill verification (executed)
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `e225726`
+**Status:** live workflow executed successfully against the single authorized isolated 5436 target; evidence preserved for Codex independent review. WP3B is NOT independently approved; this record documents self-verification only.
+
+## Topology
+
+- Compose file `docker-compose.migration-backfill-test.yml` (repo root): explicit project name `hearth-migration-backfill-test`, `postgres:16-alpine`, loopback-only `127.0.0.1:5436:5432`, credentials exclusively via mandatory `HEARTH_MIGRATION_BACKFILL_TEST_PASSWORD` (`:?` fail-fast, no fallback), healthcheck.
+- Target identity: database `hearth_migration_backfill_test`, user `hearth_backfill_test`, PostgreSQL 16.16; fresh anonymous volume; dedicated network `hearth-migration-backfill-test_default`. Filtered inspection only — never dumped `Config.Env`.
+- Guard `wp3/backfill-target-guard.mjs`: fail-closed — exactly `127.0.0.1:5436`, exact database/user, non-empty password, no query params/fragments; rejects non-loopback hosts and every other port/user/database (cross-guard rejections are regression-tested). Validation only — never connects, never prints credentials.
+
+## Tooling
+
+| File | Role |
+|---|---|
+| `wp3/backfill-target-guard.mjs` | Fail-closed configuration validation for the 5436 backfill target. |
+| `wp3/run-backfill-verification.mjs` | Runner: `target-protection` (26-check rejection matrix, config-validation only, zero filesystem mutation), `preflight` (read-only identity + mandatory empty-database guard), `all` (full workflow: mandatory preconditions on one dedicated physical client, approved-hash + WP2B-evidence verification, predecessor-only 0000+0001 migration via the installed Drizzle migrator, scenarios A–G, concurrency lock exercise, permanent 0002 application, repeatability, run-scoped evidence). |
+| `tests/wp3-backfill.test.mjs` | 19 mocked regression tests (guard matrix, statement validation, scenario semantics, concurrency core, evidence lifecycle, dispatch). Complete suite 184/184 PASS. |
+
+## Live results (2026-12-17)
+
+- Pre-run: 184/184 regression tests; target protection 26/26 PASS exit 0; approved hashes matched (`0000` = `7191e76b…e55a37`, `0001` = `49f21b66…0760a38`, `0002` = `10df8433…73495`); WP2B live-evidence hash `edc2d65f…db485c`; port 5436 free; no project/container/volume conflicts.
+- `all` executed ONCE: **247 checks passed, 0 failed, RESULT: PASS, exit 0**; all 11 planned stages reached; stderr empty; evidence `evidence-wp3/2026-12-17T19-57-46-314Z-af449649bf32/evidence.json` (PASS).
+- Scenarios A–G (rollback-controlled; each restores the complete 71-column baseline and two-entry history): A empty dataset updated=0; B all-unresolved updated=5 (three/two households); C mixed ownership updated=3 / pre_populated=2; D all-correct updated=0 / pre_populated=5; E conflicting ownership → prerequisite block raised SQLSTATE P0001, no silent repair; F rollback after successful update restored the baseline; G read-only catalog documentation of the enforcing Stage 1 constraints (no constraint weakened/disabled/removed).
+- Concurrency locks: connection A held the two actual candidate LOCK statements; connection B (independently identity-validated) read successfully while writes to both locked tables were blocked (bounded `lock_timeout`, expected SQLSTATE 55P03); locks released via rollback; baseline unchanged.
+- Permanent phase: 0002 applied via the installed Drizzle migrator; history 3 entries (approved hashes); all five occurrences acquired authoritative ownership; column-level before/after diff confined to `task_occurrences.household_id`; catalog structural invariance; repeatability second run applied nothing (data/schema/history identical).
+
+## Post-run behavior (by design)
+
+The target is now populated. The mandatory empty-database precondition therefore REFUSES any subsequent `preflight`/`all` run (post-run observation: identity checks 4/4 pass, empty-database guard fails closed, exit 1). Populated targets are never reset. Re-verification requires a fresh isolated target under separate authorization.
+
+## Preservation
+
+- Container `hearth-migration-backfill-test` left running (healthy) with its database and anonymous volume preserved for Codex independent review. No teardown, deletion, reset or `down` was performed; destructive removal requires separate explicit product-owner approval.
+- Evidence preserved under the gitignored `tools/migration-recovery/evidence-wp3/` root; the WP2B `evidence-wp2b/` and WP2A `evidence/` locations were untouched.

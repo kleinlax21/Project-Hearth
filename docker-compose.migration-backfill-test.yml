@@ -1,0 +1,30 @@
+# Stage 2A.1B-WP3B — Isolated household ownership backfill verification target.
+#
+# Dedicated, disposable PostgreSQL 16 instance used ONLY by
+# tools/migration-recovery/wp3/run-backfill-verification.mjs. It is fully
+# isolated from the development (5432), standard test (5433), WP2A migration-test
+# (5434) and WP2B upgrade-test (5435) targets; the WP3 backfill target guard
+# refuses every port/database/user combination except this one.
+#
+# Credentials are supplied via the environment; there is no default and no
+# fallback. The file fails fast if the password variable is unset or empty:
+#   HEARTH_MIGRATION_BACKFILL_TEST_PASSWORD=... docker compose -f docker-compose.migration-backfill-test.yml up -d
+name: hearth-migration-backfill-test
+
+services:
+  migration-backfill-test:
+    image: postgres:16-alpine
+    container_name: hearth-migration-backfill-test
+    environment:
+      POSTGRES_DB: hearth_migration_backfill_test
+      POSTGRES_USER: hearth_backfill_test
+      # No fallback: compose errors out if the variable is unset or empty.
+      POSTGRES_PASSWORD: ${HEARTH_MIGRATION_BACKFILL_TEST_PASSWORD:?HEARTH_MIGRATION_BACKFILL_TEST_PASSWORD must be set}
+    ports:
+      # Loopback-only host mapping; the container-internal port stays 5432.
+      - "127.0.0.1:5436:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hearth_backfill_test -d hearth_migration_backfill_test"]
+      interval: 2s
+      timeout: 5s
+      retries: 10
