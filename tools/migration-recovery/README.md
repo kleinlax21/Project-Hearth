@@ -468,3 +468,77 @@ missing index association, missing FK, gate stop before repeatability).
 port mapping and real evidence generation remain for WP2B-2. R2A is not
 independently approved. R2B (credential protection hardening, evidence file
 detail) remains an explicitly assigned future work package.
+## Stage 2A.1B-WP2B-1-R2B — Credential protection and run-scoped upgrade evidence
+
+Independent review APPROVED WP2B-1-R2A (`5d7b285`) and assigned three
+additional findings, corrected here (mock-only; no live database, no Docker
+commands):
+
+- **R2B-01 — timestamp identity coverage.** `TIMESTAMP_COLUMNS` omitted
+  `recurring_tasks.start_date`, so that column was compared as a raw driver
+  `Date` (millisecond precision) while all other timestamp columns were
+  compared losslessly via `to_char`. The map now covers all 17 timestamp
+  columns across the nine fixture tables. `tests/r2b-hardening.test.mjs`
+  derives the expected map from the fixture table definitions, so a future
+  column addition cannot silently omit its timestamp columns.
+- **R2B-02 — PostgreSQL credential handling.** Empirically confirmed root
+  cause: WHATWG `URL.password` returns the **encoded** form of the password
+  while the installed `pg-connection-string` (pg 8.23.1, Node v26.15.0)
+  **decodes exactly once**. `registerPasswordFromUrl` therefore registers
+  both the encoded and the decoded-once variants, so redaction covers either
+  form appearing in an error message. `upgradeConnectionProperties` decodes
+  the credential exactly once and fails closed with
+  `UpgradeTargetValidationError('MALFORMED_CREDENTIAL_ENCODING')` on
+  malformed percent-encoding. The `target-protection` positive control
+  registers the credential variants before any reporting path exists.
+- **R2B-03 — durable run-scoped evidence.** New `wp2b-evidence.mjs`:
+  unique run IDs, `wx`-exclusive directory creation, atomic tmp+rename
+  persistence, RUNNING→PASS/FAIL lifecycle, per-stage planning, and redaction
+  applied on EVERY serialization. The upgrade runner records observed data
+  only (run identity, migration history, fixture counts, legacy preservation,
+  additive column values, ownership derivation, catalog metadata,
+  repeatability): unreached phases are never fabricated, and an interrupted
+  run remains status=RUNNING — never PASS. Evidence lives in the dedicated
+  `tools/migration-recovery/evidence-wp2b/<runId>/evidence.json` root,
+  separate from the preserved WP2A `evidence/` directory. Tests never create
+  it; the legacy `evidenceDir: null` suppression contract is preserved. The
+  run is created BEFORE any live mutation; PASS is finalized only on full
+  success; a failure records a sanitized FAIL and rethrows the primary error.
+
+Regression coverage: 27 new tests in `tests/r2b-hardening.test.mjs` (R2B-01
+timestamp derivation; C1–C13 credentials; E1–E13 evidence lifecycle), full
+suite 140/140 PASS, exit 0.
+
+### Live upgrade run procedure (DOCUMENTATION ONLY — WP2B-2, not executed)
+
+The following procedure is documented for the authorized WP2B-2 live run; it
+was NOT executed in this assignment (mock-only scope).
+
+1. **Credential preparation (secure).** Generate a strong password for the
+   disposable target and provide it ONLY via the environment variable
+   `HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD`. The compose file has no
+   fallback (`:?` fail-fast) and the password must never be committed,
+   logged, or pasted into reports. Redaction registers both encoded and
+   decoded-once variants (R2B-02), but the safest practice remains a
+   dedicated, single-use credential for the 5435 target only.
+2. **Start the isolated target.** `docker compose -f
+   docker-compose.migration-upgrade-test.yml up -d` — explicit project name
+   `hearth-migration-upgrade-test`, postgres:16-alpine, loopback-only
+   `127.0.0.1:5435:5432`. Verify port/container identity BEFORE any run:
+   `docker compose ps` and `docker inspect` must show the published port is
+   exactly 5435 on 127.0.0.1 and the container belongs to the
+   `hearth-migration-upgrade-test` project. Never point the runner at any
+   other port, database, or host; the upgrade guard rejects WP2A/dev/test
+   targets (5434/5432/5433) fail-closed.
+3. **Run the verification.** `node tools/migration-recovery/run-upgrade-
+   verification.mjs all` with `HEARTH_MIGRATION_UPGRADE_TEST_URL` set to the
+   isolated target URL. Expected: exit 0, run-scoped evidence finalized PASS
+   under `tools/migration-recovery/evidence-wp2b/<runId>/`.
+4. **Stop conditions.** Any failed mandatory check stops the workflow before
+   the repeatability migration (VerificationGateError); a non-zero CLI exit
+   finalizes a sanitized FAIL evidence record. On any unexpected failure,
+   STOP — do not retry against a mutated target.
+5. **No reset.** A previously populated upgrade target is REFUSED, never
+   reset. Disposable-target teardown is `docker compose ... down -v` only
+   after the run completes and evidence is preserved; the preserved WP2A
+   `evidence/` directory is never modified.

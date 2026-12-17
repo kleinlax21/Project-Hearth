@@ -603,3 +603,36 @@ Codex independently verified and APPROVED WP2B-1-R1 (`9c187b9`): 96/96 regressio
 - Mock-only: the mock emulates the production `to_char` capture behavior; actual PostgreSQL 16 `to_char` formatting against a live target is confirmed during the authorized WP2B-2 run. Real PostgreSQL upgrade execution, the container-internal identity check, the docker-inspect port mapping and real evidence generation remain for WP2B-2.
 - Remaining R2B items (explicitly assigned elsewhere): credential protection hardening, evidence file detail.
 - WP2B-1-R2A is **not** independently approved; this record documents self-verification only.
+- WP2B-1-R2A is **not** independently approved; this record documents self-verification only.
+
+---
+
+## Stage 2A.1B-WP2B-1-R2B — Credential protection and run-scoped upgrade evidence
+
+**Date:** 2026-12-17 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `5d7b285`
+**Scope:** Correction of three independently identified findings (R2B-01…R2B-03) in the mock-only isolated upgrade verification tooling (`tools/migration-recovery/`). **MOCK-ONLY: no live database connections of any kind; no Docker commands; no real migrations executed; no evidence files written by tests.** The live upgrade run remains WP2B-2, pending separate authorization.
+
+### Independent-review context
+
+Codex independently reviewed and APPROVED WP2B-1-R2A (`5d7b285`). R2B corrects three additional findings assigned from that review.
+
+### Findings corrected
+
+- **R2B-01 — timestamp identity coverage.** `TIMESTAMP_COLUMNS.recurring_tasks` omitted `start_date`, so `start_date` was captured as a raw driver `Date` (millisecond precision) during legacy-preservation and repeatability comparisons while every other timestamp column was compared losslessly via `to_char`. The map now covers all 17 timestamp columns across the nine fixture tables (`start_date` included); a regression test derives the expected map from the fixture table definitions so a future column addition cannot silently omit its timestamp columns.
+- **R2B-02 — PostgreSQL credential handling.** Empirically confirmed root cause: WHATWG `URL.password` returns the **encoded** form of the password while the installed `pg-connection-string` (pg 8.23.1, Node v26.15.0) **decodes exactly once**. `registerPasswordFromUrl` now registers both the encoded and the decoded-once variants so redaction covers either form appearing in an error message; `upgradeConnectionProperties` decodes the credential exactly once and fails closed with `UpgradeTargetValidationError('MALFORMED_CREDENTIAL_ENCODING')` on malformed percent-encoding instead of passing an ambiguous value to pg. The `target-protection` positive control registers the credential variants before any reporting path.
+- **R2B-03 — durable run-scoped evidence.** New `wp2b-evidence.mjs`: unique run IDs, `wx`-exclusive directory creation, atomic tmp+rename persistence, RUNNING→PASS/FAIL lifecycle, per-stage planning, redaction applied on EVERY serialization. The upgrade runner records observed data only (identity, history, fixture counts, legacy preservation, additive values, ownership derivation, catalog metadata, repeatability) — unreached phases are never fabricated and an interrupted run remains status=RUNNING, never PASS. Evidence root is the dedicated `tools/migration-recovery/evidence-wp2b/<runId>/evidence.json`, separate from the preserved WP2A `evidence/` directory; tests never create it (legacy `evidenceDir: null` suppression contract preserved). The run is created BEFORE any live mutation; PASS is finalized only on full success; a failure records a sanitized FAIL and rethrows.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **140/140 PASS, exit 0** (113 preserved + 27 new in `tests/r2b-hardening.test.mjs`: R2B-01 timestamp derivation, C1–C13 credentials, E1–E13 evidence lifecycle).
+- `node --check` clean on all touched modules; `git diff --check` reports only the pre-existing `AGENTS.md` EOF blank line (pre-existing working-tree change, untouched). `tools/migration-recovery/evidence-wp2b/` confirmed NOT created by the test run; preserved `evidence/*.json` timestamps unchanged.
+
+### Limitations / remaining
+
+- Mock-only: the mock emulates driver/redactor behaviour; real PostgreSQL 16 `to_char` formatting, the 5435 container identity (docker inspect) and real evidence generation remain for the authorized WP2B-2 live run.
+- `.gitignore` has no rule for `tools/migration-recovery/evidence-wp2b/`; the file is outside this assignment's permitted scope, so generated live-run evidence will simply remain untracked until a follow-up decides the ignore rule.
+- WP2B-1-R2B is **not** independently approved; this record documents self-verification only.
+
+### Status
+
+WP2B-1-R2B **complete, pending independent review**. WP2B-2 (live upgrade run) remains pending separate authorization.

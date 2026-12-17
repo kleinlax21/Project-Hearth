@@ -87,12 +87,30 @@ export function describeThrown(value) {
  * Best-effort registration of the password embedded in a connection URL for
  * subsequent redaction. Never returns or logs the password; silently ignores
  * unparseable input (the target guard is the authority on validity).
+ *
+ * R2B-02: WHATWG URL parsing keeps the userinfo PERCENT-ENCODED
+ * (url.password === the raw encoded form), while the installed pg driver
+ * (pg-connection-string) delivers the DECODED value to PostgreSQL. Both
+ * representations of a supplied credential can therefore appear in error
+ * paths, so BOTH the encoded and the decoded-once form are registered here,
+ * before any reporting path could expose them. Malformed percent-encoding is
+ * NOT decoded (and never reproduced in output); the connection-properties
+ * boundary rejects such configurations safely.
  */
 export function registerPasswordFromUrl(candidate) {
   if (typeof candidate !== 'string' || candidate === '') return;
   try {
     const parsed = new URL(candidate);
+    // 1. The encoded form exactly as it appears in the URL.
     registerSecret(parsed.password);
+    // 2. The decoded-once form that PostgreSQL actually receives.
+    try {
+      const decoded = decodeURIComponent(parsed.password);
+      if (decoded !== parsed.password) registerSecret(decoded);
+    } catch {
+      // Malformed percent-encoding: the encoded form is still registered.
+      // The upgrade connection-properties boundary rejects such credentials.
+    }
   } catch {
     // Not a parseable URL — nothing to register. Validation happens elsewhere.
   }

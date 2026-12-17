@@ -136,19 +136,41 @@ export function validateUpgradeTarget(candidate) {
  * connection string) to pg.Pool, so the driver cannot reinterpret anything.
  * The password is included but must never be logged or persisted.
  *
+ * R2B-02 correction: WHATWG URL parsing keeps the userinfo PERCENT-ENCODED
+ * (url.password returns the raw encoded form), while the installed pg driver
+ * decodes a connection string EXACTLY ONCE (pg-connection-string). Passing
+ * the raw encoded property to pg would therefore supply the wrong credential
+ * and could leave the decoded form visible in simulated error output. The
+ * validated password is here decoded EXACTLY ONCE — no more, no less — so
+ * pg receives precisely the credential PostgreSQL expects. Malformed percent
+ * encoding is rejected safely (no credential content is reproduced) instead
+ * of being silently mangled; no fallback credential is ever introduced.
+ *
  * @param {unknown} candidate - candidate connection URL (typically from env)
  * @returns {{ host: string, port: number, user: string, password: string, database: string }}
  */
 export function upgradeConnectionProperties(candidate) {
   const validated = validateUpgradeTarget(candidate);
-  // Re-parse only to extract the password component; all other properties
+  // Re-parse only to extract the credential component; all other properties
   // come from the validated descriptor above.
   const parsed = new URL(typeof candidate === 'string' ? candidate : '');
+  let password;
+  try {
+    // Exactly ONE decode: the decoded form is what PostgreSQL expects.
+    password = decodeURIComponent(parsed.password);
+  } catch {
+    // Malformed percent-encoding (e.g. '%zz' or a trailing '%'). Reject
+    // safely WITHOUT reproducing any credential content.
+    throw new UpgradeTargetValidationError(
+      'MALFORMED_CREDENTIAL_ENCODING',
+      'Upgrade target credentials contain malformed percent-encoding; refusing to connect (no credential content is reproduced).',
+    );
+  }
   return {
     host: validated.hostname,
     port: Number(validated.port),
     user: validated.user,
-    password: parsed.password,
+    password,
     database: validated.database,
   };
 }

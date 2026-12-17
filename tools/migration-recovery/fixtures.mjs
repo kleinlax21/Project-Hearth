@@ -74,16 +74,23 @@ export const BASELINE_COLUMNS = Object.freeze({
 
 // R2A-02: timestamp WITHOUT time zone columns per the preserved
 // 0000_mean_spectrum.sql (every baseline timestamp column is declared
-// `timestamp`, i.e. timestamp without time zone). Capture queries format
-// these columns with to_char(col, 'YYYY-MM-DD HH24:MI:SS.US') so the full
-// PostgreSQL microsecond precision survives into the comparison strings;
+// `timestamp`, i.e. timestamp without time zone). R2B-01: candidate
+// 0001 adds ONE further timestamp WITHOUT time zone column —
+// recurring_tasks.start_date (see the preserved
+// 0001_additive_stage2a.sql: ADD COLUMN "start_date" timestamp) — which is
+// therefore also losslessly formatted by the capture queries. Capture queries
+// format these columns with to_char(col, 'YYYY-MM-DD HH24:MI:SS.US') so the
+// full PostgreSQL microsecond precision survives into the comparison strings;
 // JavaScript Date (millisecond precision) is never used for these values.
+// The complete expected set after 0001 is 17 timestamp columns; the
+// regression suite derives that set INDEPENDENTLY from the preserved 0000
+// and 0001 SQL definitions (tests/r2b-hardening.test.mjs).
 export const TIMESTAMP_COLUMNS = Object.freeze({
   households: ['created_at'],
   locations: ['created_at'],
   products: ['created_at'],
   purchase_receipts: ['recorded_at'],
-  recurring_tasks: ['due_date', 'next_due_date', 'created_at'],
+  recurring_tasks: ['due_date', 'next_due_date', 'created_at', 'start_date'],
   shopping_lines: ['purchased_at', 'received_at', 'created_at'],
   stock_balances: ['last_movement_at'],
   stock_movements: ['occurred_at', 'recorded_at', 'created_at'],

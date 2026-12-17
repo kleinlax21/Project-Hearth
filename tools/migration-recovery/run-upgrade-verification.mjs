@@ -88,6 +88,7 @@ import {
   describeUpgradeTarget,
 } from './upgrade-target-guard.mjs';
 import { describeThrown, registerPasswordFromUrl } from './safe-report.mjs';
+import { createUpgradeEvidenceRun } from './wp2b-evidence.mjs';
 import {
   MandatoryPreconditionError,
   isFailure,
@@ -113,6 +114,25 @@ import {
 const HERE = path.dirname(url.fileURLToPath(import.meta.url));
 const MIGRATIONS_DIR = path.join(HERE, 'migrations');
 const EVIDENCE_DIR = path.join(HERE, 'evidence');
+// R2B-03: dedicated evidence root for WP2B upgrade verification runs.
+// Run-scoped, collision-safe, separate from the preserved WP2A evidence
+// directory. Created lazily on the first LIVE run only — never by tests.
+const EVIDENCE_WP2B_DIR = path.join(HERE, 'evidence-wp2b');
+
+// R2B-03: ordered verification stages of the upgrade workflow. Evidence
+// records which stages were ACTUALLY reached; unreached phases are never
+// fabricated. An interrupted run remains status=RUNNING (never PASS).
+export const UPGRADE_EVIDENCE_STAGES = Object.freeze([
+  'mandatory-preconditions',
+  'baseline-migration',
+  'fixtures',
+  'legacy-capture',
+  'upgrade-migration',
+  'post-upgrade-verification',
+  'verification-gate',
+  'repeatability',
+  'finalization',
+]);
 
 const journal = JSON.parse(
   fs.readFileSync(path.join(MIGRATIONS_DIR, 'meta', '_journal.json'), 'utf8'),
@@ -320,6 +340,8 @@ export async function upgradeIdentityChecks(client) {
     String(identity.port) === '5432', `inet_server_port()=${identity.port}`);
   mandatoryCheck('identity: engine is PostgreSQL 16',
     /PostgreSQL 16\./.test(identity.version), String(identity.version).split(',')[0]);
+  // R2B-03: return the OBSERVED identity for evidence (never substituted).
+  return identity;
 }
 
 export async function upgradeEmptyDatabaseChecks(client) {
@@ -362,6 +384,8 @@ export async function baselineHistoryChecks(client) {
   mandatoryCheck('baseline: history hash matches sha256 of 0000_mean_spectrum.sql',
     historyMatchesJournal(actual, expected),
     'expected 0000 hash and created_at from the journal');
+  // R2B-03: return the OBSERVED history for evidence.
+  return actual;
 }
 
 /** After the baseline-only phase: candidate 0001 must NOT be applied yet. */
@@ -420,13 +444,17 @@ export async function insertFixtures(client) {
 
 /** MANDATORY post-insertion verification: exact row counts per table. */
 export async function fixtureCountChecks(client) {
+  // R2B-03: return the OBSERVED per-table counts for evidence.
+  const counts = {};
   for (const table of FIXTURE_INSERT_ORDER) {
     const expected = FIXTURE_ROW_COUNTS[table];
     const rows = (await client.query(`SELECT count(*)::int AS count FROM ${table}`)).rows;
     const actual = Number(rows[0]?.count);
+    counts[table] = actual;
     mandatoryCheck(`fixtures inserted: ${table} has ${expected} rows`,
       actual === expected, `found ${actual}`);
   }
+  return counts;
 }
 
 // ---------------------------------------------------------------------------
@@ -994,6 +1022,8 @@ function defaultPrepareBaselineDir() {
 export function createUpgradePool(candidate) {
   // Explicit connection properties built from VALIDATED components: the
   // configuration consumed by pg cannot diverge from the validated target.
+  // R2B-02: upgradeConnectionProperties decodes validated URL credentials
+  // EXACTLY ONCE, so pg receives the credential PostgreSQL expects.
   const props = upgradeConnectionProperties(candidate);
   return new pg.Pool({
     host: props.host,
@@ -1010,6 +1040,8 @@ export function createUpgradePool(candidate) {
 const seams = {
   poolFactory: createUpgradePool,
   evidenceDir: EVIDENCE_DIR,
+  // R2B-03: run-scoped upgrade evidence root (evidence-wp2b/).
+  upgradeEvidenceDir: EVIDENCE_WP2B_DIR,
   prepareBaselineDir: defaultPrepareBaselineDir,
   // Production default: the real installed Drizzle migrator. Regression tests
   // inject narrow controlled fault-injection wrappers through this seam.
@@ -1021,11 +1053,18 @@ const seams = {
 
 export function configureSeams(overrides) {
   Object.assign(seams, overrides);
+  // Legacy suppression contract (preserved for existing mocked tests): an
+  // explicit null evidenceDir suppresses ALL evidence writing for this
+  // runner, including the run-scoped upgrade evidence.
+  if (overrides.evidenceDir === null && !('upgradeEvidenceDir' in overrides)) {
+    seams.upgradeEvidenceDir = null;
+  }
 }
 
 export function resetSeams() {
   seams.poolFactory = createUpgradePool;
   seams.evidenceDir = EVIDENCE_DIR;
+  seams.upgradeEvidenceDir = EVIDENCE_WP2B_DIR;
   seams.prepareBaselineDir = defaultPrepareBaselineDir;
   seams.migrateFn = (db, config) => migrate(db, config);
   seams.fixtures = FIXTURES;
@@ -1077,17 +1116,57 @@ function recordPureResults(results) {
 }
 
 /**
+ * Explicit column identities accompanying captured rows (R2B-03 evidence).
+ * includeAdditive=false mirrors captureOriginalRows (63 baseline columns);
+ * includeAdditive=true mirrors captureAllRows (71 columns after 0001).
+ */
+function captureColumnIdentities(includeAdditive) {
+  const identities = {};
+  for (const table of FIXTURE_INSERT_ORDER) {
+    identities[table] = includeAdditive
+      ? [...BASELINE_COLUMNS[table], ...(ADDITIVE_COLUMNS[table] ?? [])]
+      : [...BASELINE_COLUMNS[table]];
+  }
+  return identities;
+}
+
+/**
  * Testable core of the full upgrade workflow. All mandatory preconditions run
  * on the SAME checked-out client; any failure throws before subsequent
  * mutation. migrateFn is injected so regression tests can prove that migration
  * execution is never reached when a mandatory precondition fails, and that
  * each phase receives the correct migrationsFolder.
+ *
+ * R2B-03: the optional `evidence` UpgradeEvidenceRun receives ONLY observed
+ * results (never substituted expectations); phases that do not run leave no
+ * evidence section behind.
  */
-export async function coreUpgradeScenario({ client, migrateFn }) {
+export async function coreUpgradeScenario({ client, migrateFn, evidence = null }) {
+  const record = evidence
+    ? (section, data) => evidence.record(section, data)
+    : () => {};
+  const stage = (name) => {
+    if (evidence) evidence.markStage(name);
+  };
+
   // --- Mandatory safety preconditions (fail closed; no mutation yet) --------
-  await upgradeIdentityChecks(client);
+  stage('mandatory-preconditions');
+  const identity = await upgradeIdentityChecks(client);
+  record('observedDatabaseIdentity', {
+    database: identity.db,
+    user: identity.usr,
+    internalServerPort: String(identity.port),
+    version: String(identity.version).split(',')[0],
+  });
   await upgradeEmptyDatabaseChecks(client); // refuses previously populated targets
-  verifyMigrationArtifactHashes();
+  const computedHashes = verifyMigrationArtifactHashes();
+  record('migrationArtifacts', {
+    computedHashes: { ...computedHashes },
+    expectedApprovedHashes: { ...APPROVED_MIGRATION_HASHES },
+    journalEntries: journal.entries.map((e) => ({ tag: e.tag, when: e.when })),
+    baselineOnlyIdentification:
+      '0000_mean_spectrum — isolated baseline-only directory with byte-identical 0000 copy and derived single-entry journal',
+  });
 
   // Fixture integrity is validated BEFORE any fixture insertion or upgrade.
   // R1-01 correction: checkFixtureIntegrity now also validates every UUID-typed
@@ -1105,24 +1184,31 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
   const baseline = seams.prepareBaselineDir();
   try {
     // --- Phase 1: baseline-only migration (0000 via installed Drizzle migrator)
+    stage('baseline-migration');
     await migrateFn(drizzle(client), { migrationsFolder: baseline.dir });
-    await baselineHistoryChecks(client); // MANDATORY: exactly 1 correct record
+    const baselineHistory = await baselineHistoryChecks(client); // MANDATORY
+    record('migrationHistoryAfterBaseline', baselineHistory);
     await baselineUpgradeAbsentChecks(client); // MANDATORY: 0001 not applied
 
     // --- Phase 2: deterministic synthetic fixtures (one transaction) --------
+    stage('fixtures');
     await insertFixtures(client);
-    await fixtureCountChecks(client); // MANDATORY: exact counts per table
+    const fixtureCounts = await fixtureCountChecks(client); // MANDATORY
+    record('fixtureRowCounts', { ...fixtureCounts });
 
     // --- Phase 3: capture ALL original application records -------------------
+    stage('legacy-capture');
     const before = await captureOriginalRows(client);
 
     // --- Phase 4: upgrade — candidate 0001 via the installed Drizzle migrator
     // R1-02 correction: revalidate the ACTUAL baseline history hash and
     // timestamp (not just the record count) immediately before applying 0001.
+    stage('upgrade-migration');
     await baselineHistoryChecks(client);
     await migrateFn(drizzle(client), { migrationsFolder: MIGRATIONS_DIR });
 
     // --- Phase 5: verification --------------------------------------------
+    stage('post-upgrade-verification');
     const after = await captureOriginalRows(client);
     const comparisons = compareCaptured(before, after);
     for (const c of comparisons) {
@@ -1130,6 +1216,12 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
         c.ok ? 'rows identical'
           : `missing=${c.missing.length} added=${c.added.length} changed=${c.changed.length}`);
     }
+    record('legacyPreservation', {
+      columns: captureColumnIdentities(false),
+      before,
+      after,
+      comparison: comparisons,
+    });
 
     // New columns captured separately from original columns.
     const occurrenceRows = (await client.query(
@@ -1142,6 +1234,11 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     const balanceRows = (await client.query(
       `SELECT id, threshold FROM stock_balances ORDER BY id`,
     )).rows;
+    record('additiveColumnValues', {
+      taskOccurrenceHouseholdIds: occurrenceRows,
+      recurringTaskAdditiveFields: taskRows,
+      stockBalanceThresholds: balanceRows,
+    });
     recordPureResults(checkOccurrenceHouseholdIdsNull(occurrenceRows));
     recordPureResults(checkRecurringTaskAdditiveDefaults(taskRows));
     recordPureResults(checkStockBalanceThresholds(balanceRows));
@@ -1149,6 +1246,10 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     // Ownership derivation: task_occurrences.household_id NULL, derivable via
     // task_id -> recurring_tasks.household_id; both households represented.
     const ownershipRows = (await client.query(OWNERSHIP_DERIVATION_SQL)).rows;
+    record('ownershipDerivation', {
+      expectedFixtureDerived: EXPECTED_OCCURRENCE_OWNERSHIP,
+      actualJoinRows: ownershipRows,
+    });
     recordPureResults(checkOwnershipDerivation(ownershipRows));
 
     // Catalog shape + migration history.
@@ -1156,7 +1257,16 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     recordPureResults(checkCatalogCounts(snap));
     // R2A-03: exact column identity set, additive column metadata, legacy
     // preservation, premature-FK absence and index-to-table associations.
-    recordPureResults(checkCandidateCatalogMetadata(snap));
+    const catalogMetadataResults = checkCandidateCatalogMetadata(snap);
+    recordPureResults(catalogMetadataResults);
+    record('candidateCatalogMetadataChecks', catalogMetadataResults);
+    record('migrationHistoryAfterUpgrade', normalizeHistoryRows(snap.history));
+    record('candidateCatalog', {
+      tables: snap.tables,
+      columns: snap.columns,
+      foreignKeys: snap.foreignKeys,
+      indexes: snap.indexes,
+    });
     recordPureResults(checkHistoryAfterUpgrade(snap.history));
 
     // --- R1-02 MANDATORY verification boundary ------------------------------
@@ -1164,6 +1274,7 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     // missing/added rows, additive defaults, occurrence household NULLness,
     // ownership derivation, catalog shape, migration history) prevents the
     // repeatability migration invocation and drives a non-zero CLI exit status.
+    stage('verification-gate');
     const failedAfterUpgrade = getCheckResults().filter((r) => !r.ok);
     if (failedAfterUpgrade.length > 0) {
       throw new VerificationGateError(
@@ -1176,17 +1287,32 @@ export async function coreUpgradeScenario({ client, migrateFn }) {
     // R1-03 correction: BOTH sides of the data comparison capture EVERY
     // application column present after 0001 (63 original + 8 additive = 71),
     // so changed additive values (e.g. stock_balances.threshold) are detected.
+    stage('repeatability');
     const dataBeforeRepeat = await captureAllRows(client);
     const schemaBefore = await snapshot(client);
     await migrateFn(drizzle(client), { migrationsFolder: MIGRATIONS_DIR });
     const dataAfterRepeat = await captureAllRows(client);
     const schemaAfter = await snapshot(client);
 
+    const dataUnchanged =
+      JSON.stringify(dataBeforeRepeat) === JSON.stringify(dataAfterRepeat);
     check('repeatability: second migrate() run leaves application data unchanged',
-      JSON.stringify(dataBeforeRepeat) === JSON.stringify(dataAfterRepeat));
+      dataUnchanged);
     const schemaKeys = ['tables', 'columns', 'foreignKeys', 'indexes', 'history'];
+    const schemaUnchanged =
+      schemaKeys.every((k) => JSON.stringify(schemaBefore[k]) === JSON.stringify(schemaAfter[k]));
     check('repeatability: second migrate() run leaves schema and history unchanged',
-      schemaKeys.every((k) => JSON.stringify(schemaBefore[k]) === JSON.stringify(schemaAfter[k])));
+      schemaUnchanged);
+    record('repeatability', {
+      columns: captureColumnIdentities(true),
+      dataBefore: dataBeforeRepeat,
+      dataAfter: dataAfterRepeat,
+      dataUnchanged,
+      schemaBefore,
+      schemaAfter,
+      schemaUnchanged,
+      migrationHistoryAfterRepeatability: normalizeHistoryRows(schemaAfter.history),
+    });
 
     return { before, after, comparisons };
   } finally {
@@ -1235,6 +1361,10 @@ function scenarioUpgradeTargetProtection() {
 
   // Positive control: the authorized upgrade target must validate.
   const authorized = `postgresql://hearth_upgrade_test:${process.env.HEARTH_MIGRATION_UPGRADE_TEST_PASSWORD ?? 'pw'}@127.0.0.1:5435/hearth_migration_upgrade_test`;
+  // R2B-02: register the credential variants in the redactor BEFORE any
+  // reporting path (URL.password returns the ENCODED form; pg-connection-string
+  // decodes exactly once — both variants must be covered).
+  registerPasswordFromUrl(authorized);
   let positiveOk = false;
   let positiveDetail = 'validation did not throw';
   try {
@@ -1272,28 +1402,56 @@ function scenarioUpgradeTargetProtection() {
 // ---------------------------------------------------------------------------
 
 async function scenarioUpgradeAll() {
-  await withUpgradeClient(async (client) => {
-    console.log(`Target: ${describeUpgradeTarget(process.env.HEARTH_MIGRATION_UPGRADE_TEST_URL)}`);
-    const { comparisons } = await coreUpgradeScenario({
-      client,
-      migrateFn: seams.migrateFn,
+  // R2B-02/R2B-03: validate the target and register its credential variants in
+  // the redactor BEFORE any evidence, pool or console output path exists.
+  requireUpgradeTargetUrl();
+  const target = describeUpgradeTarget(process.env.HEARTH_MIGRATION_UPGRADE_TEST_URL);
+  // R2B-03: run-scoped evidence. The run is created BEFORE any live mutation;
+  // if evidence initialisation throws, the command fails closed without ever
+  // opening a connection or invoking a migration.
+  const store = createUpgradeEvidenceRun(seams.upgradeEvidenceDir);
+  if (store) {
+    store.planStages(UPGRADE_EVIDENCE_STAGES);
+    store.record('runIdentity', {
+      runId: store.runId,
+      command: 'upgrade-all',
+      scenario: 'isolated existing-household upgrade verification (WP2B)',
+      target,
+      stagesPlanned: [...UPGRADE_EVIDENCE_STAGES],
+    });
+  }
+  try {
+    console.log(`Target: ${target}`);
+    await withUpgradeClient(async (client) => {
+      await coreUpgradeScenario({ client, migrateFn: seams.migrateFn, evidence: store });
     });
     const failed = checkResults.filter((r) => !r.ok);
-    writeEvidence('wp2b-upgrade-verification.json', {
-      generatedAt: new Date().toISOString(),
-      target: describeUpgradeTarget(process.env.HEARTH_MIGRATION_UPGRADE_TEST_URL),
-      migrationHashes: { ...APPROVED_MIGRATION_HASHES },
-      comparisons,
-      checks: getCheckResults(),
-      result: failed.length === 0 ? 'PASS' : 'FAIL',
-    });
-    if (seams.evidenceDir) {
-      console.log('Evidence: tools/migration-recovery/evidence/wp2b-upgrade-verification.json');
+    if (store) {
+      // PASS is finalized ONLY after every mandatory phase completed and no
+      // recorded check failed. An interrupted run stays RUNNING (never PASS).
+      store.markStage('finalization');
+      store.finalizePass({ target, checks: getCheckResults() });
+      console.log(`Evidence: ${store.runDir}${path.sep}evidence.json`);
     }
-  });
-  // Explicit success contract for the CLI dispatcher: only an explicit true
-  // counts as success (isFailure predicate).
-  return getCheckResults().every((r) => r.ok);
+    // Explicit success contract for the CLI dispatcher: only an explicit true
+    // counts as success (isFailure predicate).
+    return failed.length === 0;
+  } catch (err) {
+    if (store) {
+      // Sanitized FAIL record; redaction is applied inside the store. A
+      // failure to persist FAIL evidence must never mask the primary error.
+      try {
+        store.finalizeFail({
+          target,
+          errorName: err && err.name ? String(err.name) : typeof err,
+          reason: describeThrown(err),
+        });
+      } catch {
+        // Intentionally ignored — the primary failure is re-thrown below.
+      }
+    }
+    throw err;
+  }
 }
 
 /**
