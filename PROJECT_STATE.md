@@ -6,8 +6,8 @@
 - **Most recent verified commit:** `251ccc2` — fix(stage2a): prevent false PASS evidence and preserve structured verification results (WP2B-1-R2B-R1) — **APPROVED by Codex independent review**
 - **Previous baseline (Stage 1):** `77c8528` — docs: mark Stage 1 complete with verified results
 - **Approved WP1 baseline:** `a350068` — passed independent static review
-- **Current ticket:** Stage 2A.1B-WP3B — LIVE verification of the isolated household ownership backfill: **COMPLETE (live verification PASS, self-verified)** — 247 checks passed, 0 failed against the single authorized isolated target `hearth-migration-backfill-test` (127.0.0.1:5436); evidence PASS; 184/184 regression tests; awaits Codex independent review. WP3A-R1 (five-statement candidate, corrected hash `10df8433…73495`) remains awaiting Codex independent re-review; WP4 (final constraints: `task_occurrences.household_id` NOT NULL + occurrence household FK) pending separate authorization.
-- **Last updated:** 2026-12-17
+- **Current ticket:** Stage 2A.1B-WP4A — occurrence integrity constraints (`task_occurrences.household_id` NOT NULL + occurrence household FKs + `recurring_tasks_id_household_uq`): **COMPLETE (candidate prepared, statically verified)** — WP4 integrity 5/5, recovery suite 184/184, exit 0 both; NOT independently approved; no live database contacted. WP3B live verification PASS (self-verified) awaits Codex independent review; WP3A-R1 (corrected hash `10df8433…73495`) awaits independent re-review; WP4B (delete-behaviour verification) requires separate authorization and was NOT started.
+- **Last updated:** 2026-12-18
 
 ## Work Log
 
@@ -31,6 +31,7 @@
 | 2026-12-17 | Stage 2A.1B-WP3A | **Complete — candidate prepared, statically verified, pending independent review** | Isolated candidate custom migration 0002 (`task_occurrences.household_id` data backfill only) generated via `generate --custom` in `tools/migration-recovery/wp3/`; 4 breakpoint-separated statements (table locks; prerequisite gates; NULL-only backfill; postcondition gates); no BEGIN/COMMIT (single Drizzle migrator transaction); 163/163 regression tests; no live database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP3A-R1 | **Complete — locking syntax corrected, awaiting independent re-review** | Codex independently reviewed `d32148e`: WP3A partially accepted; one blocking defect WP3A-R1-01 (invalid mixed-mode comma-separated `LOCK TABLE` — PostgreSQL applies ONE lock mode per comma-separated table list). Corrected candidate SQL to five breakpoint-separated statements (two separate locks preserving acquisition order; prerequisite; backfill; postcondition); SQL-only change — journal/snapshots/predecessors/active app files untouched; candidate hash `530575fb…32a8e` → `10df8433…73495`; focused 14/14, complete suite 165/165 PASS exit 0; no live database contacted, no Docker commands |
 | 2026-12-17 | Stage 2A.1B-WP3B | **Complete — live verification PASS, pending independent review** | LIVE isolated backfill verification executed ONCE against the authorized `hearth-migration-backfill-test` (127.0.0.1:5436): target protection 26/26; `all` 247 checks passed, 0 failed, exit 0; scenarios A–G exactly as specified (A 0; B 5; C 3/2; D 0/5; E P0001; F rollback restored; G constraints documented); concurrency locks SQLSTATE 55P03; permanent 0002 application; repeatability no-op; evidence `evidence-wp3/2026-12-17T19-57-46-314Z-af449649bf32/evidence.json` (PASS); post-run suite 184/184; container and database preserved for review |
+| 2026-12-18 | Stage 2A.1B-WP4A | **Complete — candidate prepared, statically verified, pending independent review** | Isolated `tools/migration-recovery/wp4/` workspace (base WP3B `1e732e1`); generated `0003_occurrence_integrity` via Drizzle Kit 0.31.11 and manually reordered to 4,1,2,3 (defect WP4A-R1-01); latent test defect WP4A-R1-02 corrected; WP4 integrity 5/5, recovery suite 184/184; no live database contacted, no Docker commands |
 
 ## Policy Updates
 
@@ -876,3 +877,44 @@ Under the actual Stage 1 schema some prerequisite failure modes may already be p
 ### Status
 
 - WP3B live verification PASS (self-verified); NOT independently approved; awaits Codex independent review. WP4 (final constraints: `task_occurrences.household_id` NOT NULL + occurrence household FK) remains pending separate authorization.
+---
+
+## Stage 2A.1B-WP4A — Occurrence integrity constraints (isolated candidate)
+
+**Date:** 2026-12-18 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `1e732e1`
+**Scope:** Isolated generation and static verification of candidate `0003_occurrence_integrity` only. **No live database contacted; no Docker command run; no migration executed; no dependency, journal, snapshot or predecessor changes; no active application files touched.**
+
+### Independent review context
+
+Robert paused automation on 2026-12-18 and delivered a manual handoff recording the WP3B review. WP4A was NOT approved at handoff. This record documents self-verification only. No WP4B authorization exists. The `verify.mjs` independent-assertion script referenced in the handoff does not exist anywhere in the workspace; per Robert's direction it was dropped and `tools/migration-recovery/wp4/integrity.test.mjs` is the single static test surface for WP4A.
+
+### Defects recorded
+
+**WP4A-R1-01 — generated migration dependency defect (artifact; not merely a test defect).** Drizzle Kit 0.31.11 generated `0003_occurrence_integrity.sql` with the required unique constraint `recurring_tasks_id_household_uq` on `recurring_tasks(id, household_id)` LAST. PostgreSQL requires a unique constraint covering the referenced columns to exist before a foreign key may reference them, so statement 3 (`occurrences_task_household_fk` referencing `recurring_tasks(id, household_id)`) cannot execute before statement 4 creates that constraint. Expected behaviour: a generated file that applies in order. Actual behaviour: the generated order is not applicable. Minimal reproduction: apply the generated file in order to a database at the 0002 state. **Evidence status: DERIVED statically from the documented PostgreSQL foreign-key requirement — the runtime failure was NOT observed, because no database is authorized for WP4A.** Repair: manual reorder to 4, 1, 2, 3 (one targeted fix). Attempt 1 of 2.
+
+**WP4A-R1-02 — latent test defect (masking).** `integrity.test.mjs` asserted a `UNIQUE` regex that mandates a space after `UNIQUE`; the generator emits `UNIQUE("id","household_id")` with no space. The assertion was unreachable before WP4A-R1-01 was repaired, because the test aborted earlier at the statement-order assertion. Corrected to a whitespace-tolerant pattern. Separately reproducible; recorded independently. Attempt 1 of 2.
+
+**Test expectation corrected (not an artifact defect).** The journal tag expectation was `'occurrence_integrity'`; the generated journal tag is `'0003_occurrence_integrity'`, consistent with the wp3 convention that the tag mirrors the SQL filename stem. The generated journal is authoritative and was preserved unchanged.
+
+### Correction applied
+
+- `tools/migration-recovery/wp4/migrations/0003_occurrence_integrity.sql` reordered from 1,2,3,4 to **4, 1, 2, 3**. No statement added, removed or edited; the statement multiset was proven identical by hash; all three `--> statement-breakpoint` separators retained (four statements, three markers); LF endings and the absent trailing newline preserved; byte length unchanged at 651.
+  - SHA-256 `20ee514a948d6591d00c0e4ac4e13e25fbb5f2050b46d6a5be0065efc7d56b16` -> `1e5d7d8fad4c50b10fe84136b592f7c066a35dc692e1e22fc2dba478d4de3756`
+- `tools/migration-recovery/wp4/schema.ts` — replaced the misleading comment claiming that declaration order controls generated SQL order.
+- `tools/migration-recovery/wp4/README.md` — corrected the same claim and added a "Manual reorder" section recording both hashes and the dependency rationale.
+- `tools/migration-recovery/wp4/integrity.test.mjs` — tag expectation corrected; dual count assertions (four statements / three markers); exact four-statement order assertions including referenced columns and referential actions; snapshot `id`/`prevId` chain; real Drizzle Kit fields (`columns`, `nullsNotDistinct`, `tableFrom`/`tableTo`/`columnsFrom`/`columnsTo`, `onDelete`/`onUpdate`); strictly ascending journal `when`; preserved-cascade checks. Five test blocks retained.
+
+### Preservation (verified after all edits)
+
+- Predecessor SQL unchanged: `0000` = `7191e76b…`, `0001` = `49f21b66…`, `0002` = `10df8433…` (full values re-verified, identical to the approved WP3A-R1 candidate).
+- Metadata unchanged: `_journal.json` = `783b0d08…`; snapshots `0000` = `5694f7a2…`, `0001` = `fe9a6a08…`, `0002` = `c4c3080a…`, `0003` = `47255424…`.
+
+### Regression results
+
+- `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0** (3/5 on disk at handoff: the journal-tag expectation and the statement-order assertion).
+- `node --test tools/migration-recovery/tests/` — **184/184 PASS, exit 0** (unchanged baseline).
+- Negative checks prepared but NOT run, per handoff. No live database, no Docker, no migration executed.
+
+### Status
+
+- WP4A candidate prepared and statically verified; NOT independently approved. No live execution. WP4B (delete-behaviour verification of the new FKs) requires separate authorization and was NOT started.
