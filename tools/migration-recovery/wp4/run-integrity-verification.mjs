@@ -62,8 +62,19 @@ import {
   checkConstraintSet,
   checkIndexSet,
   checkColumnMetadata,
+  checkExactColumnSet,
   checkHistoryRows,
   EXPECTED_HOUSEHOLD_ID_NULLABILITY,
+  EXPECTED_PRIMARY_KEYS,
+  EXPECTED_PKEY_INDEXES,
+  EXPECTED_WP4_INDEX_KEY_COLUMNS,
+  EXPECTED_BASELINE_FOREIGN_KEYS,
+  EXPECTED_STAGE0001_FOREIGN_KEYS,
+  EXPECTED_BASELINE_EXPLICIT_INDEXES,
+  EXPECTED_STAGE0001_EXPLICIT_INDEXES,
+  EXPECTED_BASELINE_COLUMN_METADATA,
+  EXPECTED_STAGE0001_COLUMN_METADATA,
+  EXPECTED_STAGE0003_COLUMN_METADATA,
   HISTORY_EXISTS_SQL,
   HISTORY_SQL,
   COLUMNS_SQL,
@@ -457,6 +468,114 @@ export async function integrityHistoryChecks(client, prefixCount, phaseLabel) {
 }
 
 // ---------------------------------------------------------------------------
+// R2-02: exact per-stage staged catalog proof
+//
+// The SAME semantic comparison functions prove the catalog after EACH approved
+// migration stage, with expectations derived ONLY from the approved migration
+// SQL (never from verified rows):
+//   after 0000 (baseline): 14 foreign keys + 9 primary keys + 0 unique
+//     constraints, 13 explicit + 9 primary-key indexes, the exact 63-column
+//     baseline information_schema metadata;
+//   after 0001 (additive): 16 foreign keys + 9 PK + 0 unique, 14 explicit +
+//     9 PK indexes, the exact 71-column metadata (household_id NULLable);
+//   0002 (backfill) is DATA-ONLY: the catalog shape must be IDENTICAL before
+//     and after the migration (JSON comparison, history excluded);
+//   after 0003 (integrity): the complete approved WP4 set + the exact
+//     71-column metadata with task_occurrences.household_id NOT NULL.
+// Any failed mandatory staged check stops the run at the first failure.
+// ---------------------------------------------------------------------------
+
+const STAGE0000_CONSTRAINT_EXPECTATIONS = Object.freeze({
+  foreignKeys: EXPECTED_BASELINE_FOREIGN_KEYS,
+  uniqueConstraints: Object.freeze([]),
+  primaryKeys: EXPECTED_PRIMARY_KEYS,
+});
+const STAGE0001_CONSTRAINT_EXPECTATIONS = Object.freeze({
+  foreignKeys: EXPECTED_STAGE0001_FOREIGN_KEYS,
+  uniqueConstraints: Object.freeze([]),
+  primaryKeys: EXPECTED_PRIMARY_KEYS,
+});
+const STAGE0000_INDEX_EXPECTATIONS = Object.freeze({
+  explicitIndexes: EXPECTED_BASELINE_EXPLICIT_INDEXES,
+  pkeyIndexes: EXPECTED_PKEY_INDEXES,
+  keyColumns: EXPECTED_WP4_INDEX_KEY_COLUMNS,
+  supportingUniqueIndex: null,
+});
+const STAGE0001_INDEX_EXPECTATIONS = Object.freeze({
+  explicitIndexes: EXPECTED_STAGE0001_EXPLICIT_INDEXES,
+  pkeyIndexes: EXPECTED_PKEY_INDEXES,
+  keyColumns: EXPECTED_WP4_INDEX_KEY_COLUMNS,
+  supportingUniqueIndex: null,
+});
+
+function recordStagedResults(results, scope) {
+  for (const r of results) check(`${scope}: ${r.label}`, r.ok, r.detail);
+  return results.every((r) => r.ok);
+}
+
+/**
+ * R2-02: MANDATORY staged catalog proof after 0000 (baseline) — exactly the
+ * 14 baseline foreign keys, 9 primary keys, 0 unique constraints, 13 explicit
+ * + 9 primary-key indexes (ordered key columns, no INCLUDE positions) and the
+ * exact 63-column baseline information_schema metadata.
+ */
+export async function integrityStage0000CatalogChecks(client) {
+  const catalog = await captureCatalog(client);
+
+  const constraintResults = checkConstraintSet(catalog.constraints, STAGE0000_CONSTRAINT_EXPECTATIONS);
+  mandatoryCheck('stage-0000 catalog: complete staged constraint set (14 FK + 9 PK + 0 UQ)',
+    recordStagedResults(constraintResults, 'stage-0000 catalog'));
+
+  const indexResults = checkIndexSet(catalog.indexes, STAGE0000_INDEX_EXPECTATIONS);
+  mandatoryCheck('stage-0000 catalog: complete staged index set (13 explicit + 9 PK)',
+    recordStagedResults(indexResults, 'stage-0000 catalog'));
+
+  const columnResults = checkExactColumnSet(catalog.columns, EXPECTED_BASELINE_COLUMN_METADATA);
+  mandatoryCheck('stage-0000 catalog: exact 63-column baseline metadata',
+    recordStagedResults(columnResults, 'stage-0000 catalog'));
+}
+
+/**
+ * R2-02: MANDATORY staged catalog proof after 0001 (additive) — exactly the
+ * 16 foreign keys (14 baseline + 2 additive), 9 PK, 0 unique constraints,
+ * 14 explicit + 9 PK indexes and the exact 71-column metadata with
+ * task_occurrences.household_id NULLable.
+ */
+export async function integrityStage0001CatalogChecks(client) {
+  const catalog = await captureCatalog(client);
+
+  const constraintResults = checkConstraintSet(catalog.constraints, STAGE0001_CONSTRAINT_EXPECTATIONS);
+  mandatoryCheck('stage-0001 catalog: complete staged constraint set (16 FK + 9 PK + 0 UQ)',
+    recordStagedResults(constraintResults, 'stage-0001 catalog'));
+
+  const indexResults = checkIndexSet(catalog.indexes, STAGE0001_INDEX_EXPECTATIONS);
+  mandatoryCheck('stage-0001 catalog: complete staged index set (14 explicit + 9 PK)',
+    recordStagedResults(indexResults, 'stage-0001 catalog'));
+
+  const columnResults = checkExactColumnSet(catalog.columns, EXPECTED_STAGE0001_COLUMN_METADATA);
+  mandatoryCheck('stage-0001 catalog: exact 71-column additive metadata',
+    recordStagedResults(columnResults, 'stage-0001 catalog'));
+}
+
+/**
+ * R2-02: 0002 is DATA-ONLY — the catalog shape (tables, columns, constraints,
+ * indexes; history excluded because the history table legitimately gains the
+ * 0002 entry) must be IDENTICAL before and after the backfill migration.
+ * MANDATORY: any catalog change during 0002 stops the run.
+ */
+export function integrityStage0002CatalogUnchangedChecks(before, after) {
+  const shape = (catalog) => JSON.stringify({
+    tables: catalog.tables,
+    columns: catalog.columns,
+    constraints: catalog.constraints,
+    indexes: catalog.indexes,
+  });
+  const identical = shape(before) === shape(after);
+  check('stage-0002 catalog: data-only migration leaves the catalog shape identical', identical);
+  mandatoryCheck('stage-0002 catalog: data-only migration leaves the catalog shape identical', identical);
+}
+
+// ---------------------------------------------------------------------------
 // Fixture insertion (transactional)
 // ---------------------------------------------------------------------------
 
@@ -617,6 +736,14 @@ export async function integrityPostIntegrityCatalogChecks(client) {
   for (const r of columnResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
   mandatoryCheck('post-0003 catalog: additive column definitions and NOT NULL ownership',
     columnResults.every((r) => r.ok));
+
+  // R2-02: the EXACT 71-column information_schema metadata after 0003 —
+  // task_occurrences.household_id is NOT NULL at this stage (no missing, extra
+  // or changed columns anywhere in the catalog).
+  const exactColumnResults = checkExactColumnSet(catalog.columns, EXPECTED_STAGE0003_COLUMN_METADATA);
+  for (const r of exactColumnResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
+  mandatoryCheck('post-0003 catalog: exact 71-column metadata with NOT NULL ownership',
+    exactColumnResults.every((r) => r.ok));
 
   const historyResults = checkHistoryRows(catalog.history, expectedHistoryEntries(4));
   for (const r of historyResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
@@ -782,6 +909,9 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   });
   const historyAfterBaseline = await integrityHistoryChecks(client, 1, 'after baseline');
   record('migrationHistoryAfterBaseline', historyAfterBaseline);
+  // R2-02: exact staged catalog proof after 0000 (14 FK / 9 PK / 0 UQ /
+  // 13 explicit indexes / exact 63-column metadata). MANDATORY.
+  await integrityStage0000CatalogChecks(client);
 
   // --- Stage 4: deterministic fixtures (transactional) ---------------------
   stage('fixtures');
@@ -806,12 +936,20 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   }
   mandatoryCheck('baseline preservation after 0001: all nine application tables unchanged',
     additivePreservation.every((p) => p.ok));
+  // R2-02: exact staged catalog proof after 0001 (16 FK / 9 PK / 0 UQ /
+  // 14 explicit indexes / exact 71-column metadata). MANDATORY.
+  await integrityStage0001CatalogChecks(client);
 
   // --- Stage 6: backfill migration 0002 (staged prefix 3) ------------------
   stage('backfill-migration');
+  // R2-02: 0002 is DATA-ONLY — capture the catalog shape before and after and
+  // require identity (history excluded: it legitimately gains the 0002 entry).
+  const catalogBeforeBackfill = await captureCatalog(client);
   await withStagedMigrationPrefix(3, async (dir) => {
     await migrateFn(drizzle(client), { migrationsFolder: dir });
   });
+  const catalogAfterBackfill = await captureCatalog(client);
+  integrityStage0002CatalogUnchangedChecks(catalogBeforeBackfill, catalogAfterBackfill);
   await integrityHistoryChecks(client, 3, 'after backfill');
   const ownershipRows = await integrityBackfillOwnershipChecks(client);
   // R1-04: persist the observed ownership SUMMARY, never full row dumps.

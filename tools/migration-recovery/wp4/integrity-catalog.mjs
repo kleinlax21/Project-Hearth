@@ -19,15 +19,39 @@
  *
  * PostgreSQL catalog facts relied on (documented, deterministic):
  *   - pg_constraint.contype: 'f' = foreign key, 'u' = unique constraint,
- *     'p' = primary key (primary keys are checked separately via table shape).
+ *     'p' = primary key. R2-01 correction: the 'p' rows are now captured and
+ *     verified explicitly (the previous contype IN ('f','u') filter silently
+ *     dropped the nine <table>_pkey constraints).
  *   - confdeltype/confupdtype codes: a = NO ACTION, r = RESTRICT,
  *     c = CASCADE, n = SET NULL, d = SET DEFAULT.
  *   - convalidated: true when the constraint is validated (all constraints
  *     created by these migrations are validated).
+ *   - UNIQUE and PRIMARY KEY constraints carry confrelid = 0 (no referenced
+ *     relation). R2-01 correction: the referenced relation is captured with a
+ *     LEFT JOIN so those rows are PRESERVED (referenced relation NULL) instead
+ *     of being silently dropped by an inner join.
  *   - A UNIQUE constraint creates a supporting unique index named after the
- *     constraint; pg_index.indisunique/indisvalid/indisready describe it and
- *     indkey (filtered attnum > 0) describes its ordered key columns.
+ *     constraint; pg_index.indisunique/indisvalid/indisready describe it,
+ *     indnkeyatts separates ordered KEY columns from INCLUDE positions and
+ *     indkey describes every key position. R2-01 correction: the previous
+ *     `attnum > 0` filter silently dropped expression key columns (indkey
+ *     entries of 0); the full ordered projection keeps every position, with
+ *     expression keys projected as the explicit '<<expression>>' placeholder.
+ *   - Driver asymmetry (demonstrated offline in
+ *     tests/wp4-integrity-verification.test.mjs against the INSTALLED
+ *     node-postgres): the type parser passes OID 1003 (name[]) through as a
+ *     raw string while OID 1009 (text[]) parses into a real JS array. The
+ *     catalog SQL therefore casts every ordered column array to ::text[]
+ *     EXPLICITLY, so the driver result shape is independent of the catalog
+ *     type.
  */
+import {
+  FIXTURES,
+  FIXTURE_INSERT_ORDER,
+  BASELINE_COLUMNS,
+  TIMESTAMP_COLUMNS,
+  EXPECTED_OCCURRENCE_OWNERSHIP,
+} from '../fixtures.mjs';
 
 // ---------------------------------------------------------------------------
 // Catalog capture SQL (read-only; executed on the caller's checked-out client)
@@ -50,31 +74,54 @@ export const COLUMNS_SQL =
 // Ordered source/target columns via WITH ORDINALITY preserve the declared
 // column ORDER of every constraint (the composite FK column order is a
 // verified property, not an incidental one).
+//
+// R2-01 corrections (WP4B-1B-R2):
+//  1. The referenced relation is a LEFT JOIN: unique/primary-key constraints
+//     carry confrelid = 0, and the previous INNER JOIN silently DROPPED those
+//     rows. They are now PRESERVED with a NULL referenced relation.
+//  2. contype 'p' (PRIMARY KEY constraints) is included: the previous
+//     contype IN ('f', 'u') filter dropped the nine <table>_pkey rows.
+//  3. The ordered column arrays are cast EXPLICITLY to ::text[]. The installed
+//     node-postgres type parser passes OID 1003 (name[]) through as a raw
+//     string while OID 1009 (text[]) parses into a real JS array (demonstrated
+//     offline in tests/wp4-integrity-verification.test.mjs); the explicit cast
+//     makes the driver result shape independent of the catalog type.
+//  4. conindid is projected for constraint <-> backing-index linkage.
 export const CONSTRAINTS_SQL =
   `SELECT con.conname, con.contype, con.convalidated, ` +
   `s.relname AS source_table, t.relname AS target_table, ` +
-  `(SELECT array_agg(a.attname ORDER BY k.ord) ` +
+  `(SELECT array_agg(a.attname::text ORDER BY k.ord)::text[] ` +
   `   FROM unnest(con.conkey) WITH ORDINALITY AS k(attnum, ord) ` +
   `   JOIN pg_attribute a ON a.attrelid = con.conrelid AND a.attnum = k.attnum) AS source_columns, ` +
-  `(SELECT array_agg(a.attname ORDER BY k.ord) ` +
+  `(SELECT array_agg(a.attname::text ORDER BY k.ord)::text[] ` +
   `   FROM unnest(con.confkey) WITH ORDINALITY AS k(attnum, ord) ` +
   `   JOIN pg_attribute a ON a.attrelid = con.confrelid AND a.attnum = k.attnum) AS target_columns, ` +
-  `con.confdeltype, con.confupdtype ` +
+  `con.confdeltype, con.confupdtype, con.conindid ` +
   `FROM pg_constraint con ` +
   `JOIN pg_class s ON con.conrelid = s.oid ` +
-  `JOIN pg_class t ON con.confrelid = t.oid ` +
+  `LEFT JOIN pg_class t ON con.confrelid = t.oid ` +
   `JOIN pg_namespace ns ON con.connamespace = ns.oid ` +
-  `WHERE ns.nspname = 'public' AND con.contype IN ('f', 'u') ` +
+  `WHERE ns.nspname = 'public' AND con.contype IN ('f', 'u', 'p') ` +
   `ORDER BY con.conname`;
 
-// indkey entries of 0 denote INCLUDED (non-key) columns; attnum > 0 keeps
-// only the ordered KEY columns.
+// R2-01 correction: the previous `attnum > 0` filter SILENTLY DROPPED
+// expression key columns (indkey entries of 0) and every INCLUDE position
+// beyond indnkeyatts. The full ordered projection now keeps every indkey
+// entry: expression keys are projected as the explicit '<<expression>>'
+// placeholder, INCLUDE columns keep their names, and indnkeyatts separates key
+// from INCLUDE positions. index_oid (pg_class.oid of the index) supports
+// conindid linkage. The ordered array is cast EXPLICITLY to ::text[] (see
+// CONSTRAINTS_SQL — the driver result shape must not depend on the catalog
+// type).
 export const INDEXES_SQL =
   `SELECT ic.relname AS index_name, tc.relname AS table_name, ` +
-  `i.indisunique, i.indisvalid, i.indisready, ` +
-  `(SELECT array_agg(a.attname ORDER BY k.ord) ` +
+  `ic.oid AS index_oid, i.indisunique, i.indisvalid, i.indisready, ` +
+  `i.indnkeyatts, ` +
+  `(SELECT array_agg( ` +
+  `    CASE WHEN k.attnum = 0 THEN '<<expression>>' ELSE a.attname::text END ` +
+  `    ORDER BY k.ord)::text[] ` +
   `   FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ` +
-  `   JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum AND a.attnum > 0) AS index_columns ` +
+  `   LEFT JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum) AS index_columns ` +
   `FROM pg_index i ` +
   `JOIN pg_class ic ON i.indexrelid = ic.oid ` +
   `JOIN pg_class tc ON i.indrelid = tc.oid ` +
@@ -177,6 +224,197 @@ export const EXPECTED_PKEY_INDEXES = Object.freeze(
     'stock_movements', 'task_occurrences',
   ].map((t) => `${t}_pkey`),
 );
+
+// ---------------------------------------------------------------------------
+// R2-01/R2-02 — additional pinned expectations, derived ONLY from the
+// approved migration SQL (never from verified rows): the primary-key
+// constraint set, the staged constraint/index sets, the pinned ORDERED key
+// columns of every approved index, and the COMPLETE information_schema
+// metadata of the 63 baseline columns.
+// ---------------------------------------------------------------------------
+
+/**
+ * R2-01: the nine PRIMARY KEY constraints (contype 'p'), one per application
+ * table. The previous CONSTRAINTS_SQL dropped these rows (contype filter plus
+ * the inner join on the referenced relation); they are now captured and
+ * verified explicitly: name, source table, ordered key columns, validated
+ * status and NO referenced relation (confrelid = 0 -> LEFT JOIN NULL).
+ */
+export const EXPECTED_PRIMARY_KEYS = Object.freeze(
+  EXPECTED_PKEY_INDEXES.map((pkeyName) => Object.freeze({
+    conname: pkeyName,
+    sourceTable: pkeyName.replace(/_pkey$/, ''),
+    sourceColumns: Object.freeze(['id']),
+  })),
+);
+
+/**
+ * R2-02: the staged constraint/index expectation sets, derived ONLY from the
+ * approved migration SQL:
+ *  - after 0000 (baseline): 14 foreign keys, 0 unique constraints,
+ *    9 primary keys, 13 explicit indexes;
+ *  - after 0001 (additive): 16 foreign keys, 0 unique constraints,
+ *    9 primary keys, 14 explicit indexes;
+ *  - after 0003 (integrity): 18 foreign keys, 1 unique constraint,
+ *    9 primary keys, 15 explicit indexes (the EXPECTED_WP4_* sets).
+ */
+export const EXPECTED_BASELINE_FOREIGN_KEYS = Object.freeze(
+  EXPECTED_WP4_FOREIGN_KEYS.slice(0, 14),
+);
+export const EXPECTED_STAGE0001_FOREIGN_KEYS = Object.freeze(
+  EXPECTED_WP4_FOREIGN_KEYS.slice(0, 16),
+);
+export const EXPECTED_BASELINE_EXPLICIT_INDEXES = Object.freeze(
+  EXPECTED_WP4_EXPLICIT_INDEXES.slice(0, 13),
+);
+export const EXPECTED_STAGE0001_EXPLICIT_INDEXES = Object.freeze(
+  EXPECTED_WP4_EXPLICIT_INDEXES.slice(0, 14),
+);
+
+/**
+ * R2-01: pinned ORDERED key columns for every approved index, derived ONLY
+ * from the approved migration SQL. An expression key column would appear as
+ * the explicit '<<expression>>' placeholder (the approved set declares none);
+ * INCLUDE positions are rejected by checkIndexSet (the approved set declares
+ * none). The complete ordered projection makes wrong key order, expression
+ * keys and unexpected INCLUDE columns detectable.
+ */
+export const EXPECTED_WP4_INDEX_KEY_COLUMNS = Object.freeze({
+  households_name_idx: Object.freeze(['name']),
+  locations_household_idx: Object.freeze(['household_id']),
+  products_household_idx: Object.freeze(['household_id']),
+  products_barcode_idx: Object.freeze(['barcode']),
+  purchase_receipts_household_idx: Object.freeze(['household_id']),
+  recurring_tasks_household_idx: Object.freeze(['household_id']),
+  shopping_lines_household_idx: Object.freeze(['household_id']),
+  stock_balances_product_location: Object.freeze(['product_id', 'location_id']),
+  stock_movements_household_idx: Object.freeze(['household_id']),
+  stock_movements_product_idx: Object.freeze(['product_id']),
+  stock_movements_operation_idx: Object.freeze(['operation_id']),
+  task_occurrences_task_idx: Object.freeze(['task_id']),
+  task_occurrences_operation_idx: Object.freeze(['operation_id']),
+  task_occurrences_household_idx: Object.freeze(['household_id']),
+  recurring_tasks_id_household_uq: Object.freeze(['id', 'household_id']),
+  households_pkey: Object.freeze(['id']),
+  locations_pkey: Object.freeze(['id']),
+  products_pkey: Object.freeze(['id']),
+  purchase_receipts_pkey: Object.freeze(['id']),
+  recurring_tasks_pkey: Object.freeze(['id']),
+  shopping_lines_pkey: Object.freeze(['id']),
+  stock_balances_pkey: Object.freeze(['id']),
+  stock_movements_pkey: Object.freeze(['id']),
+  task_occurrences_pkey: Object.freeze(['id']),
+});
+
+/**
+ * R2-02: the COMPLETE information_schema metadata of the 63 baseline columns
+ * (0000_mean_spectrum.sql), derived ONLY from the approved SQL: data_type,
+ * character_maximum_length, nullability and the information_schema rendering
+ * of the column default. checkExactColumnSet verifies the staged column set
+ * EXACTLY at every stage (no missing, extra or changed columns). The
+ * information_schema default renderings are the documented PostgreSQL
+ * representations: function defaults verbatim ('gen_random_uuid()', 'now()'),
+ * literal defaults cast to their type (''America/Chicago''::character
+ * varying, 'false', '0', '1').
+ */
+export const EXPECTED_BASELINE_COLUMN_METADATA = Object.freeze({
+  'households.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'households.name': Object.freeze({ dataType: 'character varying', maxLength: '100', nullable: 'NO', defaultText: null }),
+  'households.timezone': Object.freeze({ dataType: 'character varying', maxLength: '50', nullable: 'NO', defaultText: "'America/Chicago'::character varying" }),
+  'households.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'locations.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'locations.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'locations.name': Object.freeze({ dataType: 'character varying', maxLength: '100', nullable: 'NO', defaultText: null }),
+  'locations.parent_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'locations.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'products.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'products.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'products.name': Object.freeze({ dataType: 'character varying', maxLength: '200', nullable: 'NO', defaultText: null }),
+  'products.category': Object.freeze({ dataType: 'character varying', maxLength: '100', nullable: 'YES', defaultText: null }),
+  'products.barcode': Object.freeze({ dataType: 'character varying', maxLength: '50', nullable: 'YES', defaultText: null }),
+  'products.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'purchase_receipts.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'purchase_receipts.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'purchase_receipts.shopping_line_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'purchase_receipts.quantity_received': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: null }),
+  'purchase_receipts.recorded_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'recurring_tasks.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'recurring_tasks.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'recurring_tasks.name': Object.freeze({ dataType: 'character varying', maxLength: '200', nullable: 'NO', defaultText: null }),
+  'recurring_tasks.frequency': Object.freeze({ dataType: 'character varying', maxLength: '50', nullable: 'NO', defaultText: null }),
+  'recurring_tasks.due_date': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.next_due_date': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.supply_requirement_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'shopping_lines.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'shopping_lines.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'shopping_lines.product_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'shopping_lines.name': Object.freeze({ dataType: 'character varying', maxLength: '200', nullable: 'NO', defaultText: null }),
+  'shopping_lines.quantity': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: null }),
+  'shopping_lines.unit': Object.freeze({ dataType: 'character varying', maxLength: '20', nullable: 'NO', defaultText: "'each'::character varying" }),
+  'shopping_lines.purchased': Object.freeze({ dataType: 'boolean', maxLength: null, nullable: 'NO', defaultText: 'false' }),
+  'shopping_lines.purchased_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'shopping_lines.received': Object.freeze({ dataType: 'boolean', maxLength: null, nullable: 'NO', defaultText: 'false' }),
+  'shopping_lines.received_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'shopping_lines.source_task_occurrence_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'shopping_lines.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'stock_balances.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'stock_balances.product_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_balances.location_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_balances.quantity': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: '0' }),
+  'stock_balances.in_stock': Object.freeze({ dataType: 'boolean', maxLength: null, nullable: 'NO', defaultText: 'false' }),
+  'stock_balances.last_movement_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'stock_movements.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'stock_movements.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_movements.product_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_movements.location_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'stock_movements.quantity': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_movements.type': Object.freeze({ dataType: 'character varying', maxLength: '20', nullable: 'NO', defaultText: null }),
+  'stock_movements.reason': Object.freeze({ dataType: 'character varying', maxLength: '255', nullable: 'YES', defaultText: null }),
+  'stock_movements.operation_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_movements.occurred_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: null }),
+  'stock_movements.recorded_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'stock_movements.created_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: 'now()' }),
+  'task_occurrences.id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: 'gen_random_uuid()' }),
+  'task_occurrences.task_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+  'task_occurrences.due_date': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'NO', defaultText: null }),
+  'task_occurrences.completed_at': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'task_occurrences.completed_by': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'task_occurrences.operation_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+});
+
+/**
+ * R2-02: the eight additive 0001 columns with their EXACT information_schema
+ * renderings (derived ONLY from the approved 0001 SQL; the literal defaults
+ * are the documented PostgreSQL information_schema representations —
+ * confirmed against the preserved WP2A/WP2B live evidence). task_occurrences
+ * .household_id is NULLable after 0001 and becomes NOT NULL only in 0003.
+ */
+export const EXPECTED_ADDITIVE_COLUMN_DEFAULT_TEXT = Object.freeze({
+  'recurring_tasks.interval_days': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: '1' }),
+  'recurring_tasks.start_mode': Object.freeze({ dataType: 'character varying', maxLength: '20', nullable: 'NO', defaultText: "'date'::character varying" }),
+  'recurring_tasks.start_date': Object.freeze({ dataType: 'timestamp without time zone', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.supply_product_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.supply_location_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+  'recurring_tasks.supply_quantity': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: '1' }),
+  'stock_balances.threshold': Object.freeze({ dataType: 'integer', maxLength: null, nullable: 'NO', defaultText: '0' }),
+  'task_occurrences.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'YES', defaultText: null }),
+});
+
+/** R2-02: the exact 71-column metadata after 0001 (63 baseline + 8 additive). */
+export const EXPECTED_STAGE0001_COLUMN_METADATA = Object.freeze({
+  ...EXPECTED_BASELINE_COLUMN_METADATA,
+  ...EXPECTED_ADDITIVE_COLUMN_DEFAULT_TEXT,
+});
+
+/**
+ * R2-02: the exact 71-column metadata after 0003 — identical to the 0001
+ * stage except task_occurrences.household_id transitions NULLable -> NOT NULL.
+ */
+export const EXPECTED_STAGE0003_COLUMN_METADATA = Object.freeze({
+  ...EXPECTED_STAGE0001_COLUMN_METADATA,
+  'task_occurrences.household_id': Object.freeze({ dataType: 'uuid', maxLength: null, nullable: 'NO', defaultText: null }),
+});
 /**
  * Expected nullability transition of task_occurrences.household_id: the column
  * is introduced NULLable (YES) by 0001 and 0003 sets it NOT NULL (NO).
@@ -222,26 +460,46 @@ export function normalizeConstraintRow(row) {
   const contype = row?.contype;
   return {
     conname: String(row?.conname ?? ''),
-    contype: contype === 'f' ? 'f' : contype === 'u' ? 'u' : `<unexpected:${String(contype)}>`,
+    contype: contype === 'f' ? 'f' : contype === 'u' ? 'u' : contype === 'p' ? 'p' : `<unexpected:${String(contype)}>`,
+    // R2-01: the raw catalog contype is preserved for the unexpected-contype
+    // defense-in-depth check.
+    rawContype: String(contype ?? ''),
     sourceTable: String(row?.source_table ?? ''),
+    // R2-01: unique/primary-key constraints carry confrelid = 0; the LEFT
+    // JOIN yields a NULL referenced relation, normalized to ''.
     targetTable: String(row?.target_table ?? ''),
     sourceColumns: normArray(row?.source_columns),
     targetColumns: normArray(row?.target_columns),
     deleteRule: row && 'confdeltype' in row ? normalizeAction(row.confdeltype) : null,
     updateRule: row && 'confupdtype' in row ? normalizeAction(row.confupdtype) : null,
     validated: row?.convalidated === true,
+    // R2-01: constraint <-> backing-index linkage (conindid).
+    conindid: row?.conindid === null || row?.conindid === undefined ? null : String(row.conindid),
   };
 }
 
 /** Normalize one captured pg_index row. */
 export function normalizeIndexRow(row) {
+  const columns = normArray(row?.index_columns);
+  // R2-01: indnkeyatts separates the ordered KEY columns from the INCLUDE
+  // positions. node-postgres may deliver int2 as a number or a string; both
+  // canonicalize to a number here.
+  const keyAtts = row?.indnkeyatts === null || row?.indnkeyatts === undefined
+    ? null
+    : Number(row.indnkeyatts);
   return {
     indexName: String(row?.index_name ?? ''),
     table: String(row?.table_name ?? ''),
     unique: row?.indisunique === true,
     valid: row?.indisvalid === true,
     ready: row?.indisready === true,
-    columns: normArray(row?.index_columns),
+    columns,
+    keyAtts,
+    keyColumns: columns !== null && keyAtts !== null ? columns.slice(0, keyAtts) : columns,
+    includeColumns: columns !== null && keyAtts !== null && columns.length > keyAtts
+      ? columns.slice(keyAtts)
+      : [],
+    indexOid: row?.index_oid === null || row?.index_oid === undefined ? null : String(row.index_oid),
   };
 }
 /**
@@ -253,7 +511,17 @@ export function normalizeIndexRow(row) {
  * @param {Array<Record<string, unknown>>} constraintRows raw pg_constraint rows
  * @returns {Array<{label: string, ok: boolean, detail: string}>}
  */
-export function checkConstraintSet(constraintRows) {
+export function checkConstraintSet(constraintRows, expectations = null) {
+  // R2-01/R2-02: the expectation sets are parameterizable so the SAME
+  // semantic comparison proves the staged constraint sets (after 0000: 14 FK
+  // + 9 PK + 0 unique; after 0001: 16 FK + 9 PK + 0 unique; after 0003:
+  // 18 FK + 9 PK + 1 unique). The production default remains the complete
+  // approved WP4 set.
+  const exp = expectations ?? {
+    foreignKeys: EXPECTED_WP4_FOREIGN_KEYS,
+    uniqueConstraints: EXPECTED_WP4_UNIQUE_CONSTRAINTS,
+    primaryKeys: EXPECTED_PRIMARY_KEYS,
+  };
   const results = [];
   const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
   if (!Array.isArray(constraintRows)) {
@@ -271,7 +539,7 @@ export function checkConstraintSet(constraintRows) {
   // Foreign keys: every pinned expectation must match EXACTLY; nothing
   // unexpected may exist.
   const fkProblems = [];
-  for (const expected of EXPECTED_WP4_FOREIGN_KEYS) {
+  for (const expected of exp.foreignKeys) {
     const row = byName.get(expected.conname);
     if (!row) {
       fkProblems.push(`${expected.conname}: missing`);
@@ -291,17 +559,17 @@ export function checkConstraintSet(constraintRows) {
     if (!row.validated) fkProblems.push(`${expected.conname}: not validated`);
   }
   for (const r of actual) {
-    if (r.contype === 'f' && !EXPECTED_WP4_FOREIGN_KEYS.some((e) => e.conname === r.conname)) {
+    if (r.contype === 'f' && !exp.foreignKeys.some((e) => e.conname === r.conname)) {
       fkProblems.push(`${r.conname}: unexpected foreign key`);
     }
   }
   if (duplicates > 0) fkProblems.push(`${duplicates} duplicate constraint name(s)`);
-  add(`catalog: exactly ${EXPECTED_WP4_FOREIGN_KEYS.length} foreign keys (names, tables, ordered columns, actions, validated)`,
+  add(`catalog: exactly ${exp.foreignKeys.length} foreign keys (names, tables, ordered columns, actions, validated)`,
     fkProblems.length === 0, fkProblems.join('; '));
 
   // Unique constraints: exactly the pinned set, with ordered membership.
   const uqProblems = [];
-  for (const expected of EXPECTED_WP4_UNIQUE_CONSTRAINTS) {
+  for (const expected of exp.uniqueConstraints) {
     const row = byName.get(expected.conname);
     if (!row) {
       uqProblems.push(`${expected.conname}: missing`);
@@ -315,22 +583,71 @@ export function checkConstraintSet(constraintRows) {
     if (!row.validated) uqProblems.push(`${expected.conname}: not validated`);
   }
   for (const r of actual) {
-    if (r.contype === 'u' && !EXPECTED_WP4_UNIQUE_CONSTRAINTS.some((e) => e.conname === r.conname)) {
+    if (r.contype === 'u' && !exp.uniqueConstraints.some((e) => e.conname === r.conname)) {
       uqProblems.push(`${r.conname}: unexpected unique constraint`);
     }
   }
-  add(`catalog: exactly ${EXPECTED_WP4_UNIQUE_CONSTRAINTS.length} unique constraint(s) (${EXPECTED_WP4_UNIQUE_CONSTRAINTS.map((e) => e.conname).join(', ')})`,
+  add(`catalog: exactly ${exp.uniqueConstraints.length} unique constraint(s) (${exp.uniqueConstraints.map((e) => e.conname).join(', ') || '(none)'})`,
     uqProblems.length === 0, uqProblems.join('; '));
+
+  // R2-01: primary-key constraints — exactly the pinned set. The previous
+  // capture DROPPED these rows entirely; they are now verified by name, type,
+  // source table, ordered key columns, validated status and NO referenced
+  // relation (confrelid = 0 -> LEFT JOIN NULL).
+  const pkProblems = [];
+  for (const expected of exp.primaryKeys) {
+    const row = byName.get(expected.conname);
+    if (!row) {
+      pkProblems.push(`${expected.conname}: missing`);
+      continue;
+    }
+    if (row.contype !== 'p') pkProblems.push(`${expected.conname}: contype is not 'p'`);
+    if (row.sourceTable !== expected.sourceTable) pkProblems.push(`${expected.conname}: source table ${row.sourceTable} != ${expected.sourceTable}`);
+    if (!sameOrderedStrings(row.sourceColumns, expected.sourceColumns)) {
+      pkProblems.push(`${expected.conname}: columns ${JSON.stringify(row.sourceColumns)} != ${JSON.stringify(expected.sourceColumns)}`);
+    }
+    if (!row.validated) pkProblems.push(`${expected.conname}: not validated`);
+    if (row.targetTable !== '') pkProblems.push(`${expected.conname}: expected NO referenced relation (confrelid = 0), got '${row.targetTable}'`);
+  }
+  for (const r of actual) {
+    if (r.contype === 'p' && !exp.primaryKeys.some((e) => e.conname === r.conname)) {
+      pkProblems.push(`${r.conname}: unexpected primary key constraint`);
+    }
+  }
+  add(`catalog: exactly ${exp.primaryKeys.length} primary-key constraint(s) (${exp.primaryKeys.map((e) => e.conname).join(', ') || '(none)'})`,
+    pkProblems.length === 0, pkProblems.join('; '));
+
+  // R2-01: defense in depth — every captured constraint row must carry one of
+  // the approved contypes. The capture query filters contype IN ('f','u','p');
+  // anything else indicates a catalog/driver mismatch.
+  const contypeProblems = [];
+  for (const r of actual) {
+    if (!['f', 'u', 'p'].includes(r.rawContype)) {
+      contypeProblems.push(`${r.conname}: contype '${r.rawContype}'`);
+    }
+  }
+  add('catalog: every constraint row carries an approved contype (f/u/p)',
+    contypeProblems.length === 0, contypeProblems.join('; '));
 
   return results;
 }
 /**
  * Compare captured index rows against the pinned approved index set:
- * presence, table association, uniqueness, validity/readiness and — for the
- * supporting unique index of recurring_tasks_id_household_uq — ordered key
- * column membership.
+ * presence, table association, uniqueness, validity/readiness, ORDERED key
+ * columns (R2-01) and absence of INCLUDE positions (the approved set declares
+ * none).
+ *
+ * R2-02: the expectation set is parameterizable so the SAME semantic
+ * comparison proves the staged index sets (after 0000: 13 explicit + 9 PK;
+ * after 0001: 14 explicit + 9 PK; after 0003: 15 explicit + 9 PK).
  */
-export function checkIndexSet(indexRows) {
+export function checkIndexSet(indexRows, expectations = null) {
+  const exp = expectations ?? {
+    explicitIndexes: EXPECTED_WP4_EXPLICIT_INDEXES,
+    pkeyIndexes: EXPECTED_PKEY_INDEXES,
+    keyColumns: EXPECTED_WP4_INDEX_KEY_COLUMNS,
+    supportingUniqueIndex: 'recurring_tasks_id_household_uq',
+  };
   const results = [];
   const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
   if (!Array.isArray(indexRows)) {
@@ -346,7 +663,7 @@ export function checkIndexSet(indexRows) {
   }
 
   const problems = [];
-  for (const expected of EXPECTED_WP4_EXPLICIT_INDEXES) {
+  for (const expected of exp.explicitIndexes) {
     const row = byName.get(expected.indexName);
     if (!row) {
       problems.push(`${expected.indexName}: missing`);
@@ -357,34 +674,61 @@ export function checkIndexSet(indexRows) {
     if (!row.valid) problems.push(`${expected.indexName}: not valid`);
     if (!row.ready) problems.push(`${expected.indexName}: not ready`);
   }
-  for (const name of EXPECTED_PKEY_INDEXES) {
+  for (const name of exp.pkeyIndexes) {
     const row = byName.get(name);
     if (!row) problems.push(`${name}: missing`);
     else if (!row.valid) problems.push(`${name}: not valid`);
   }
   for (const r of actual) {
-    if (!EXPECTED_WP4_EXPLICIT_INDEXES.some((e) => e.indexName === r.indexName)
-      && !EXPECTED_PKEY_INDEXES.includes(r.indexName)) {
+    if (!exp.explicitIndexes.some((e) => e.indexName === r.indexName)
+      && !exp.pkeyIndexes.includes(r.indexName)) {
       problems.push(`${r.indexName}: unexpected index`);
     }
   }
   if (duplicates > 0) problems.push(`${duplicates} duplicate index name(s)`);
-  add(`catalog: exactly ${EXPECTED_WP4_EXPLICIT_INDEXES.length} explicit + ${EXPECTED_PKEY_INDEXES.length} primary-key indexes (identity, uniqueness, validity)`,
+  add(`catalog: exactly ${exp.explicitIndexes.length} explicit + ${exp.pkeyIndexes.length} primary-key indexes (identity, uniqueness, validity)`,
     problems.length === 0, problems.join('; '));
+
+  // R2-01: ORDERED key columns for every approved index (explicit AND
+  // primary-key). Wrong key order and expression key columns (the explicit
+  // '<<expression>>' placeholder) are detectable through the complete ordered
+  // projection; the approved set declares no INCLUDE columns, so any captured
+  // INCLUDE position is rejected. When the driver does not deliver
+  // indnkeyatts the comparison falls back to the full column list (lenient,
+  // never fabricated).
+  const orderProblems = [];
+  for (const expectedName of [...exp.explicitIndexes.map((e) => e.indexName), ...exp.pkeyIndexes]) {
+    const row = byName.get(expectedName);
+    if (!row) {
+      orderProblems.push(`${expectedName}: missing`);
+      continue;
+    }
+    const expectedOrder = exp.keyColumns[expectedName];
+    if (expectedOrder && !sameOrderedStrings(row.keyColumns, expectedOrder)) {
+      orderProblems.push(`${expectedName}: key columns ${JSON.stringify(row.keyColumns)} != ${JSON.stringify(expectedOrder)}`);
+    }
+    if (row.includeColumns.length > 0) {
+      orderProblems.push(`${expectedName}: unexpected INCLUDE positions ${JSON.stringify(row.includeColumns)}`);
+    }
+  }
+  add(`catalog: ordered key columns match the approved projection for all ${exp.explicitIndexes.length + exp.pkeyIndexes.length} index(es) (no unexpected INCLUDE positions)`,
+    orderProblems.length === 0, orderProblems.join('; '));
 
   // Supporting unique index for the 0003 unique constraint: identity,
   // uniqueness, validity and ordered key columns (id, household_id).
-  const supporting = byName.get('recurring_tasks_id_household_uq');
-  const supportingOk = !!supporting
-    && supporting.table === 'recurring_tasks'
-    && supporting.unique === true
-    && supporting.valid === true
-    && sameOrderedStrings(supporting.columns, ['id', 'household_id']);
-  add('catalog: recurring_tasks_id_household_uq supporting unique index is unique, valid, on (id, household_id)',
-    supportingOk,
-    supporting
-      ? `table=${supporting.table} unique=${supporting.unique} valid=${supporting.valid} columns=${JSON.stringify(supporting.columns)}`
-      : 'supporting index missing');
+  if (exp.supportingUniqueIndex) {
+    const supporting = byName.get(exp.supportingUniqueIndex);
+    const supportingOk = !!supporting
+      && supporting.table === 'recurring_tasks'
+      && supporting.unique === true
+      && supporting.valid === true
+      && sameOrderedStrings(supporting.columns, ['id', 'household_id']);
+    add('catalog: recurring_tasks_id_household_uq supporting unique index is unique, valid, on (id, household_id)',
+      supportingOk,
+      supporting
+        ? `table=${supporting.table} unique=${supporting.unique} valid=${supporting.valid} columns=${JSON.stringify(supporting.columns)}`
+        : 'supporting index missing');
+  }
 
   return results;
 }
@@ -432,6 +776,66 @@ export function checkColumnMetadata(columnRows, expectations) {
     }
   }
   add(`catalog: ${Object.keys(expectations).length} expected column definition(s) match exactly`,
+    problems.length === 0, problems.join('; '));
+  return results;
+}
+
+/**
+ * R2-02: exact-set verification of the staged column metadata against the
+ * pinned COMPLETE baseline metadata (EXPECTED_BASELINE_COLUMN_METADATA).
+ * Every captured information_schema column row must correspond to a pinned
+ * baseline column (no missing, no extra) and every pinned column must match
+ * exactly: data_type, character_maximum_length, is_nullable and the
+ * information_schema rendering of the column default. Generated OIDs are
+ * irrelevant here; the comparison is stable across regenerated OIDs.
+ */
+export function checkExactColumnSet(columnRows, expectations = EXPECTED_BASELINE_COLUMN_METADATA) {
+  const results = [];
+  const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
+  if (!Array.isArray(columnRows)) {
+    add('catalog: column rows are an array', false, 'not an array');
+    return results;
+  }
+  const byKey = new Map();
+  let duplicates = 0;
+  for (const row of columnRows) {
+    const key = `${String(row?.table_name ?? '')}.${String(row?.column_name ?? '')}`;
+    if (byKey.has(key)) duplicates += 1;
+    else byKey.set(key, row);
+  }
+  const problems = [];
+  for (const [name, expected] of Object.entries(expectations)) {
+    const actual = byKey.get(name);
+    if (!actual) {
+      problems.push(`${name}: missing`);
+      continue;
+    }
+    if (String(actual.data_type ?? '') !== expected.dataType) {
+      problems.push(`${name}: data_type ${actual.data_type} != ${expected.dataType}`);
+    }
+    const actualLen = actual.character_maximum_length === null || actual.character_maximum_length === undefined
+      ? null
+      : String(actual.character_maximum_length);
+    if (actualLen !== expected.maxLength) {
+      problems.push(`${name}: max_length ${actualLen} != ${expected.maxLength}`);
+    }
+    if (String(actual.is_nullable ?? '') !== expected.nullable) {
+      problems.push(`${name}: is_nullable ${actual.is_nullable} != ${expected.nullable}`);
+    }
+    const actualDefault = actual.column_default === null || actual.column_default === undefined
+      ? null
+      : String(actual.column_default);
+    if (actualDefault !== expected.defaultText) {
+      problems.push(`${name}: column_default ${actualDefault} != ${expected.defaultText}`);
+    }
+  }
+  for (const key of byKey.keys()) {
+    if (!Object.prototype.hasOwnProperty.call(expectations, key)) {
+      problems.push(`${key}: unexpected column`);
+    }
+  }
+  if (duplicates > 0) problems.push(`${duplicates} duplicate column row(s)`);
+  add(`catalog: exactly ${Object.keys(expectations).length} baseline column definition(s) match exactly (data_type, max_length, nullability, default)`,
     problems.length === 0, problems.join('; '));
   return results;
 }

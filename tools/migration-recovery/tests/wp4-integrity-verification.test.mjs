@@ -60,6 +60,10 @@ import {
   EXPECTED_WP4_FOREIGN_KEYS,
   EXPECTED_WP4_EXPLICIT_INDEXES,
   EXPECTED_PKEY_INDEXES,
+  EXPECTED_WP4_INDEX_KEY_COLUMNS,
+  EXPECTED_BASELINE_FOREIGN_KEYS,
+  EXPECTED_STAGE0001_FOREIGN_KEYS,
+  EXPECTED_BASELINE_COLUMN_METADATA,
 } from '../wp4/integrity-catalog.mjs';
 import {
   APPROVED_SQL_HASHES,
@@ -143,25 +147,25 @@ const ADDITIVE_COLUMN_ROWS = [
   is_nullable,
 }));
 
-const BASELINE_COLUMN_METADATA = {
-  'recurring_tasks.frequency': { data_type: 'character varying', character_maximum_length: 50, is_nullable: 'NO' },
-  'recurring_tasks.due_date': { data_type: 'timestamp without time zone', is_nullable: 'YES' },
-  'recurring_tasks.next_due_date': { data_type: 'timestamp without time zone', is_nullable: 'YES' },
-  'recurring_tasks.supply_requirement_id': { data_type: 'uuid', is_nullable: 'YES' },
-};
-
+// R2-02: the mock emulates the EXACT information_schema metadata of the 63
+// baseline columns, derived from the pinned approved-SQL expectations
+// (EXPECTED_BASELINE_COLUMN_METADATA). The previous generic 'text' placeholder
+// shape could never satisfy the exact staged-set verification.
 function baselineColumnRows() {
   const rows = [];
   for (const table of FIXTURE_INSERT_ORDER) {
     for (const column of BASELINE_COLUMNS[table]) {
-      const override = BASELINE_COLUMN_METADATA[`${table}.${column}`] ?? {};
+      const meta = EXPECTED_BASELINE_COLUMN_METADATA[`${table}.${column}`];
+      if (!meta) {
+        throw new Error(`test fixture gap: no pinned metadata for ${table}.${column}`);
+      }
       rows.push({
         table_name: table,
         column_name: column,
-        data_type: override.data_type ?? 'text',
-        character_maximum_length: override.character_maximum_length ?? null,
-        column_default: override.column_default ?? null,
-        is_nullable: override.is_nullable ?? 'YES',
+        data_type: meta.dataType,
+        character_maximum_length: meta.maxLength === null ? null : meta.maxLength,
+        column_default: meta.defaultText === null ? null : meta.defaultText,
+        is_nullable: meta.nullable,
       });
     }
   }
@@ -172,8 +176,13 @@ function actionCode(rule) {
   return { 'no action': 'a', cascade: 'c', 'set null': 'n', restrict: 'r', 'set default': 'd' }[rule];
 }
 
-function constraintRows(integrityApplied) {
-  const fkCount = integrityApplied ? EXPECTED_WP4_FOREIGN_KEYS.length : 16;
+// R2-02: the mock emulates the STAGED catalog faithfully — the FK count tracks
+// the applied migration stage (14 after 0000, 16 after 0001, 18 after 0003)
+// so the runner's exact per-stage staged proof is exercised, not bypassed.
+function constraintRows(state) {
+  const fkCount = state.integrityApplied ? EXPECTED_WP4_FOREIGN_KEYS.length
+    : state.additiveApplied ? EXPECTED_STAGE0001_FOREIGN_KEYS.length
+    : EXPECTED_BASELINE_FOREIGN_KEYS.length;
   const rows = EXPECTED_WP4_FOREIGN_KEYS.slice(0, fkCount).map((e) => ({
     conname: e.conname,
     contype: 'f',
@@ -185,43 +194,71 @@ function constraintRows(integrityApplied) {
     confdeltype: actionCode(e.deleteRule),
     confupdtype: actionCode(e.updateRule),
   }));
-  if (integrityApplied) {
+  // R2-01: the capture now includes the nine contype 'p' rows
+  // (confrelid = 0 -> NULL referenced relation). The mock emulates the real
+  // catalog shape so the PK verification is exercised, not bypassed.
+  for (const name of EXPECTED_PKEY_INDEXES) {
+    rows.push({
+      conname: name,
+      contype: 'p',
+      convalidated: true,
+      source_table: name.replace(/_pkey$/, ''),
+      target_table: null,
+      source_columns: ['id'],
+      target_columns: null,
+      confdeltype: null,
+      confupdtype: null,
+      conindid: null,
+    });
+  }
+  if (state.integrityApplied) {
     rows.push({
       conname: 'recurring_tasks_id_household_uq',
       contype: 'u',
       convalidated: true,
       source_table: 'recurring_tasks',
-      target_table: 'recurring_tasks',
+      target_table: null,
       source_columns: ['id', 'household_id'],
       target_columns: null,
       confdeltype: 'a',
       confupdtype: 'a',
+      conindid: null,
     });
   }
   return rows;
 }
 
-function indexRows(integrityApplied) {
-  const explicit = integrityApplied
-    ? EXPECTED_WP4_EXPLICIT_INDEXES
-    : EXPECTED_WP4_EXPLICIT_INDEXES.filter((e) => e.indexName !== 'recurring_tasks_id_household_uq');
-  const rows = explicit.map((e) => ({
-    index_name: e.indexName,
-    table_name: e.table,
-    indisunique: e.unique,
-    indisvalid: true,
-    indisready: true,
-    index_columns: e.indexName === 'recurring_tasks_id_household_uq'
-      ? ['id', 'household_id']
-      : null,
-  }));
-  rows.push(...EXPECTED_PKEY_INDEXES.map((name) => ({
+function indexRows(state) {
+  // R2-02 staged fidelity: explicit index count tracks the applied stage —
+  // 13 after 0000, 14 after 0001 (task_occurrences_household_idx), 15 after
+  // 0003 (recurring_tasks_id_household_uq backing index).
+  const explicitCount = state.integrityApplied ? 15 : state.additiveApplied ? 14 : 13;
+  const explicit = EXPECTED_WP4_EXPLICIT_INDEXES.slice(0, explicitCount);
+  // R2-01: the capture now projects the ORDERED key columns, indnkeyatts and
+  // the index OID. The mock supplies the approved ordered projection so wrong
+  // key order / unexpected INCLUDE positions would be detectable.
+  const rows = explicit.map((e, i) => {
+    const cols = EXPECTED_WP4_INDEX_KEY_COLUMNS[e.indexName] ?? null;
+    return {
+      index_name: e.indexName,
+      table_name: e.table,
+      indisunique: e.unique,
+      indisvalid: true,
+      indisready: true,
+      index_columns: cols ? [...cols] : null,
+      indnkeyatts: cols ? cols.length : null,
+      index_oid: String(16400 + i),
+    };
+  });
+  rows.push(...EXPECTED_PKEY_INDEXES.map((name, i) => ({
     index_name: name,
     table_name: name.replace(/_pkey$/, ''),
-    indisunique: false,
+    indisunique: true,
     indisvalid: true,
     indisready: true,
-    index_columns: null,
+    index_columns: ['id'],
+    indnkeyatts: 1,
+    index_oid: String(16500 + i),
   })));
   return rows;
 }
@@ -318,6 +355,22 @@ function integrityMock(options = {}) {
     // any other value (including falsy) is thrown. Lets probes target one
     // specific statement deterministically (e.g. scenario B's BEGIN).
     queryFault = null,
+    // R2-02/R2-03 fault hook: function(kind, rows) for the catalog query
+    // families 'columns' | 'constraints' | 'indexes'. Returning undefined
+    // means "no fault"; the returned value REPLACES the rows. Probes use it
+    // to corrupt the emulated catalog (extra column, wrong key order, wrong
+    // default, missing object) and prove the staged verification fails.
+    catalogFault = null,
+    // R2-03 fault hook: occurrence IDs whose INSERT is silently discarded
+    // (success reported, row never persisted). Proves scenario L's row-level
+    // in-transaction ordering proof is non-vacuous: an executor that drops
+    // the valid L insertion cannot pass.
+    dropInsertIds = null,
+    // R2-03 fault hook: an occurrence id that enforceTaskDelete corrupts with
+    // SAME-COUNT identity corruption — the row is removed and a clone under a
+    // DIFFERENT id is re-inserted, so every COUNT check still passes and only
+    // the row-level fixture-survival proof detects it.
+    sameCountCascadeCorruptionId = null,
   } = options;
 
   // Follow-up fault hook: the composite FK's reported constraint name.
@@ -498,6 +551,25 @@ function integrityMock(options = {}) {
     state.rows.task_occurrences = (state.rows.task_occurrences ?? []).filter(
       (o) => String(o.task_id) !== id,
     );
+    // R2-03 probe: SAME-COUNT identity corruption — the designated occurrence
+    // is removed and a clone under a DIFFERENT id is re-inserted. Every count
+    // check still passes; only the row-level fixture-survival proof detects
+    // the corrupted identity.
+    if (options.sameCountCascadeCorruptionId) {
+      const corruptedId = String(options.sameCountCascadeCorruptionId);
+      const victim = (state.rows.task_occurrences ?? []).find(
+        (o) => String(o.id) === corruptedId,
+      );
+      state.rows.task_occurrences = (state.rows.task_occurrences ?? []).filter(
+        (o) => String(o.id) !== corruptedId,
+      );
+      if (victim) {
+        state.rows.task_occurrences.push({
+          ...victim,
+          id: `${corruptedId}-corrupted`,
+        });
+      }
+    }
     state.rows.recurring_tasks = (state.rows.recurring_tasks ?? []).filter(
       (t) => String(t.id) !== id,
     );
@@ -600,13 +672,27 @@ function integrityMock(options = {}) {
               : r,
           );
         }
+        if (options.catalogFault) {
+          const faulty = options.catalogFault('columns', rows);
+          if (faulty !== undefined) rows = faulty;
+        }
         return { rows };
       }
       if (lower.includes('pg_constraint')) {
-        return { rows: constraintRows(state.integrityApplied) };
+        let rows = constraintRows(state);
+        if (options.catalogFault) {
+          const faulty = options.catalogFault('constraints', rows);
+          if (faulty !== undefined) rows = faulty;
+        }
+        return { rows };
       }
       if (lower.includes('pg_index')) {
-        return { rows: indexRows(state.integrityApplied) };
+        let rows = indexRows(state);
+        if (options.catalogFault) {
+          const faulty = options.catalogFault('indexes', rows);
+          if (faulty !== undefined) rows = faulty;
+        }
+        return { rows };
       }
 
       // Fixture count verification + scenario count probes (optional WHERE).
@@ -657,6 +743,12 @@ function integrityMock(options = {}) {
         });
         if (table === 'task_occurrences') enforceOccurrenceInsert(row);
         if (table === 'recurring_tasks') enforceTaskInsert(row);
+        // R2-03 probe: silently discard a designated occurrence INSERT while
+        // reporting success (an executor that drops the valid L insertion).
+        if (table === 'task_occurrences' && options.dropInsertIds
+          && options.dropInsertIds.some((id) => String(id) === String(row.id))) {
+          return { rows: [] };
+        }
         (state.rows[table] ??= []).push(row);
         return { rows: [] };
       }
@@ -2424,4 +2516,237 @@ test('probe 2: falsy operation rejection + failed ROLLBACK — safe phase diagno
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+// ===========================================================================
+// WP4B-1B-R2 — non-vacuous fault probes for the R2 verification additions.
+// Each injected fault MUST fail at its intended checkpoint with exit 1; the
+// healthy control run must PASS with the staged proofs recorded. Mock-only;
+// scratch evidence uses exclusively owned system temp directories outside the
+// repository. No live database, Docker or network access.
+// ===========================================================================
+
+test('R2-02: catalog fidelity faults fail at the intended staged checkpoint (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+
+  const runWithFault = async (catalogFault) => {
+    const harness = integrityHarness({ catalogFault });
+    useMocks(harness);
+    configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    return { code, failed: failedChecks(), harness };
+  };
+
+  // (a) EXTRA COLUMN: the exact staged column set must reject an unexpected
+  // column at the FIRST catalog proof (stage-0000), stopping the run before
+  // the additive migration (history stays at exactly the baseline entry).
+  {
+    const { code, failed, harness } = await runWithFault((kind, rows) => (
+      kind === 'columns'
+        ? [...rows, {
+            table_name: 'task_occurrences',
+            column_name: 'unexpected_extra_column',
+            data_type: 'text',
+            character_maximum_length: null,
+            column_default: null,
+            is_nullable: 'YES',
+          }]
+        : undefined
+    ));
+    assert.equal(code, 1);
+    assert.ok(failed.some((r) => r.label === 'stage-0000 catalog: exact 63-column baseline metadata'),
+      `expected the staged 63-column proof to fail, got: ${failed.map((r) => r.label).join(' | ')}`);
+    assert.equal(harness.mock.state.history.length, 1,
+      'the run must stop at the first staged proof (baseline only)');
+  }
+
+  // (b) WRONG KEY ORDER: the ordered key-column projection must reject a
+  // reversed composite key (stock_balances_product_location exists after
+  // 0000, so the stage-0000 proof is the intended checkpoint).
+  {
+    const { code, failed, harness } = await runWithFault((kind, rows) => (
+      kind === 'indexes'
+        ? rows.map((r) => (r.index_name === 'stock_balances_product_location'
+            ? { ...r, index_columns: [...r.index_columns].reverse() }
+            : r))
+        : undefined
+    ));
+    assert.equal(code, 1);
+    assert.ok(failed.some((r) => r.label === 'stage-0000 catalog: complete staged index set (13 explicit + 9 PK)'),
+      `expected the staged index proof to fail, got: ${failed.map((r) => r.label).join(' | ')}`);
+    assert.equal(harness.mock.state.history.length, 1);
+  }
+
+  // (c) WRONG DEFAULT RENDERING: a literal default rendered without its
+  // information_schema cast must be rejected by the exact column proof.
+  {
+    const { code, failed, harness } = await runWithFault((kind, rows) => (
+      kind === 'columns'
+        ? rows.map((r) => (r.table_name === 'households' && r.column_name === 'timezone'
+            ? { ...r, column_default: "'America/Chicago'" }
+            : r))
+        : undefined
+    ));
+    assert.equal(code, 1);
+    assert.ok(failed.some((r) => r.label === 'stage-0000 catalog: exact 63-column baseline metadata'),
+      `expected the staged 63-column proof to fail, got: ${failed.map((r) => r.label).join(' | ')}`);
+    assert.equal(harness.mock.state.history.length, 1);
+  }
+
+  // (d) MISSING CONSTRAINT: a removed baseline foreign key must be rejected by
+  // the exact staged constraint proof.
+  {
+    const { code, failed, harness } = await runWithFault((kind, rows) => {
+      if (kind !== 'constraints') return undefined;
+      const firstFk = rows.findIndex((r) => r.contype === 'f');
+      return [...rows.slice(0, firstFk), ...rows.slice(firstFk + 1)];
+    });
+    assert.equal(code, 1);
+    assert.ok(failed.some((r) => r.label === 'stage-0000 catalog: complete staged constraint set (14 FK + 9 PK + 0 UQ)'),
+      `expected the staged constraint proof to fail, got: ${failed.map((r) => r.label).join(' | ')}`);
+    assert.equal(harness.mock.state.history.length, 1);
+  }
+
+  // (e) EXTRA CONSTRAINT: an unexpected foreign key must be rejected by the
+  // exact staged constraint proof.
+  {
+    const { code, failed, harness } = await runWithFault((kind, rows) => (
+      kind === 'constraints'
+        ? [...rows, {
+            conname: 'surprise_extra_fk',
+            contype: 'f',
+            convalidated: true,
+            source_table: 'task_occurrences',
+            target_table: 'households',
+            source_columns: ['household_id'],
+            target_columns: ['id'],
+            confdeltype: 'a',
+            confupdtype: 'a',
+          }]
+        : undefined
+    ));
+    assert.equal(code, 1);
+    assert.ok(failed.some((r) => r.label === 'stage-0000 catalog: complete staged constraint set (14 FK + 9 PK + 0 UQ)'),
+      `expected the staged constraint proof to fail, got: ${failed.map((r) => r.label).join(' | ')}`);
+    assert.equal(harness.mock.state.history.length, 1);
+  }
+});
+
+test('R2-02: repeatability catalog drift is detected at the repeatability checkpoint (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  let columnsQueries = 0;
+  const harness = integrityHarness({
+    catalogFault: (kind, rows) => {
+      if (kind !== 'columns') return undefined;
+      columnsQueries += 1;
+      // The full flow issues exactly 8 catalog columns queries, in order:
+      // (1) stage-0000 proof, (2) stage-0001 proof, (3)+(4) the data-only
+      // 0002 before/after captures, (5) pre-0003, (6) post-0003, and
+      // (7)+(8) the repeatability before/after captures. Corrupt ONLY the
+      // repeatability pair, with DISTINCT content per invocation, so the two
+      // captures differ and every migration-phase proof stays healthy.
+      if (columnsQueries <= 6) return undefined;
+      return [...rows, {
+        table_name: 'task_occurrences',
+        column_name: `drift_${columnsQueries}`,
+        data_type: 'text',
+        character_maximum_length: null,
+        column_default: null,
+        is_nullable: 'YES',
+      }];
+    },
+  });
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+  assert.equal(columnsQueries, 8, 'the full flow issues exactly 8 catalog columns queries');
+  const failed = failedChecks();
+  assert.equal(failed.length, 1,
+    `the drift must fail ONLY the repeatability catalog check, got: ${failed.map((r) => r.label).join(' | ')}`);
+  assert.equal(failed[0].label, 'repeatability: complete catalog identical after the repeated invocation');
+});
+
+test('R2-03: a silently discarded valid L insertion fails scenario L row-level (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  // The executor reports success for the valid L INSERT but never persists it.
+  // Scenario L's row-level ordering proof must catch the missing row before
+  // the intended invalid statement runs; fail-closed then stops at L.
+  const harness = integrityHarness({ dropInsertIds: [SCEN.OCC_L] });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b-r2-drop-l-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id),
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L']);
+    assert.equal(doc.sections.scenarioL.ok, false);
+    assert.ok(String(doc.sections.scenarioL.scenarioError ?? '').includes('not observable in-transaction'),
+      `scenario L must fail at the row-level ordering proof, got: ${doc.sections.scenarioL.scenarioError}`);
+    assertNoSecret(cap.lines.join('\n'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R2-03: same-count cascade corruption fails scenario I row-level (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  // The cascade removes fixture occurrence OCC.A_FILTER_DONE and re-inserts a
+  // clone under a DIFFERENT id: every COUNT check still passes, so only the
+  // row-level fixture-survival proof can detect the corruption. Fail-closed
+  // stops at I.
+  const harness = integrityHarness({ sameCountCascadeCorruptionId: OCC.A_FILTER_DONE });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b-r2-same-count-cascade-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id),
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I']);
+    assert.equal(doc.sections.scenarioI.ok, false);
+    assert.ok(String(doc.sections.scenarioI.scenarioError ?? '').includes('A_FILTER_DONE'),
+      `scenario I must fail at the row-level fixture-survival proof, got: ${doc.sections.scenarioI.scenarioError}`);
+    assertNoSecret(cap.lines.join('\n'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R2: healthy mock run records every staged catalog proof and exits 0', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 0);
+  assert.equal(failedChecks().length, 0);
+  const results = getCheckResults();
+  // The staged proof families are RECORDED (non-vacuous) and all pass. The
+  // stage-0002 family is a single shape-identity comparison recorded twice
+  // (check + mandatory aggregation); the 0000/0001 families carry the full
+  // constraint/index/column sub-checks plus their aggregation.
+  for (const [family, minimum] of [
+    ['stage-0000 catalog:', 8],
+    ['stage-0001 catalog:', 8],
+    ['stage-0002 catalog:', 2],
+  ]) {
+    const familyResults = results.filter((r) => r.label.startsWith(family));
+    assert.ok(familyResults.length >= minimum,
+      `expected staged ${family} proof checks to be recorded, got ${familyResults.length}`);
+    assert.ok(familyResults.every((r) => r.ok),
+      `all staged ${family} proof checks must pass`);
+  }
+  assert.ok(results.some((r) => r.label.startsWith('repeatability: complete catalog identical')),
+    'the repeatability catalog comparison must be recorded');
+  assertNoSecret(cap.lines.join('\n'));
 });

@@ -572,16 +572,48 @@ export async function scenarioH(client) {
 /**
  * I: existing task deletion cascades to its occurrences (approved baseline
  * cascade behavior). Any rejection is recorded as a scenario FAILURE.
+ *
+ * R2-03: row-level (not merely count) in-transaction proof — the controlled
+ * occurrences are observed by identity BEFORE the intended DELETE (proving
+ * they persisted inside the transaction) and are observed GONE by identity
+ * after it, while a fixture occurrence under a different task is observed
+ * row-level still present (same-count cascade corruption is detectable).
  */
 export async function scenarioI(client) {
   await q(client, INSERT_TASK_SQL, [SCEN.TASK_I, HOUSEHOLD_A, 'WP4B scenario I', 'weekly', '2026-04-16', '2026-04-23', null, '2026-04-01']);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_I_1, SCEN.TASK_I, '2026-04-16', null, null, SCEN.OP_I_1, HOUSEHOLD_A]);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_I_2, SCEN.TASK_I, '2026-04-23', null, null, SCEN.OP_I_2, HOUSEHOLD_A]);
+  // R2-03: row-level BEFORE proof — both controlled occurrences persisted
+  // in-transaction with the expected identity prior to the cascade DELETE.
+  for (const [occId, label] of [[SCEN.OCC_I_1, 'OCC_I_1'], [SCEN.OCC_I_2, 'OCC_I_2']]) {
+    const before = await q(client, SELECT_OCC_IDENTITY_SQL, [occId]);
+    if (before.length !== 1
+      || String(before[0].id ?? '') !== occId
+      || String(before[0].task_id ?? '') !== SCEN.TASK_I
+      || String(before[0].household_id ?? '') !== HOUSEHOLD_A) {
+      throw new ScenarioFailure('I', `controlled occurrence ${label} not observable in-transaction before cascade: ${JSON.stringify(before)}`);
+    }
+  }
   await q(client, DELETE_TASK_BY_ID_SQL, [SCEN.TASK_I]);
   const taskRows = await q(client, SELECT_TASK_BY_ID_SQL, [SCEN.TASK_I]);
   if (taskRows.length !== 0) throw new ScenarioFailure('I', 'controlled task survived cascade deletion');
   const occRows = await q(client, SELECT_OCC_COUNT_BY_TASK_SQL, [SCEN.TASK_I]);
   if (!isCount(occRows, 0)) throw new ScenarioFailure('I', 'controlled occurrences survived cascade deletion');
+  // R2-03: row-level AFTER proof — the controlled occurrence identities are
+  // gone, and a fixture occurrence under a surviving task is STILL present
+  // with its expected identity (count-only verification cannot detect a
+  // same-count cascade corruption).
+  for (const [occId, label] of [[SCEN.OCC_I_1, 'OCC_I_1'], [SCEN.OCC_I_2, 'OCC_I_2']]) {
+    const after = await q(client, SELECT_OCC_IDENTITY_SQL, [occId]);
+    if (after.length !== 0) throw new ScenarioFailure('I', `controlled occurrence ${label} survived cascade deletion (row-level): ${JSON.stringify(after)}`);
+  }
+  const fixtureRows = await q(client, SELECT_OCC_IDENTITY_SQL, [OCC.A_FILTER_DONE]);
+  if (fixtureRows.length !== 1
+    || String(fixtureRows[0].id ?? '') !== OCC.A_FILTER_DONE
+    || String(fixtureRows[0].task_id ?? '') !== TASK.A_FILTER
+    || String(fixtureRows[0].household_id ?? '') !== HOUSEHOLD_A) {
+    throw new ScenarioFailure('I', `fixture occurrence A_FILTER_DONE corrupted by the cascade (row-level): ${JSON.stringify(fixtureRows)}`);
+  }
   const totalRows = await q(client, SELECT_OCC_TOTAL_SQL);
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('I', `fixture occurrence count changed after cascade: ${JSON.stringify(totalRows)}`);
   return successOutcome('I');
@@ -591,12 +623,37 @@ export async function scenarioI(client) {
  * J: household deletion cascades through recurring_tasks to
  * task_occurrences (approved baseline cascade chain). Any rejection is
  * recorded as a scenario FAILURE; fixture households/occurrences must remain.
+ *
+ * R2-03: row-level (not merely count) in-transaction proof — the controlled
+ * household/task/occurrences are observed by identity BEFORE the cascade
+ * DELETE and observed GONE by identity after it, while the fixture
+ * households A and B and a fixture occurrence are observed row-level still
+ * present with their expected identities.
  */
 export async function scenarioJ(client) {
   await q(client, INSERT_HOUSEHOLD_SQL, [SCEN.HH_J, 'WP4B scenario J', 'UTC', '2026-04-01']);
   await q(client, INSERT_TASK_SQL, [SCEN.TASK_J, SCEN.HH_J, 'WP4B scenario J task', 'weekly', '2026-04-16', '2026-04-23', null, '2026-04-01']);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_J_1, SCEN.TASK_J, '2026-04-16', null, null, SCEN.OP_J_1, SCEN.HH_J]);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_J_2, SCEN.TASK_J, '2026-04-23', null, null, SCEN.OP_J_2, SCEN.HH_J]);
+  // R2-03: row-level BEFORE proof — the controlled chain persisted
+  // in-transaction prior to the cascade DELETE.
+  const hhBefore = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [SCEN.HH_J]);
+  if (hhBefore.length !== 1 || String(hhBefore[0].id ?? '') !== SCEN.HH_J) {
+    throw new ScenarioFailure('J', `controlled household not observable in-transaction before cascade: ${JSON.stringify(hhBefore)}`);
+  }
+  const taskBefore = await q(client, SELECT_TASK_BY_ID_SQL, [SCEN.TASK_J]);
+  if (taskBefore.length !== 1 || String(taskBefore[0].id ?? '') !== SCEN.TASK_J) {
+    throw new ScenarioFailure('J', `controlled task not observable in-transaction before cascade: ${JSON.stringify(taskBefore)}`);
+  }
+  for (const [occId, label] of [[SCEN.OCC_J_1, 'OCC_J_1'], [SCEN.OCC_J_2, 'OCC_J_2']]) {
+    const before = await q(client, SELECT_OCC_IDENTITY_SQL, [occId]);
+    if (before.length !== 1
+      || String(before[0].id ?? '') !== occId
+      || String(before[0].task_id ?? '') !== SCEN.TASK_J
+      || String(before[0].household_id ?? '') !== SCEN.HH_J) {
+      throw new ScenarioFailure('J', `controlled occurrence ${label} not observable in-transaction before cascade: ${JSON.stringify(before)}`);
+    }
+  }
   await q(client, DELETE_HOUSEHOLD_BY_ID_SQL, [SCEN.HH_J]);
   const hhRows = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [SCEN.HH_J]);
   if (hhRows.length !== 0) throw new ScenarioFailure('J', 'controlled household survived cascade deletion');
@@ -604,6 +661,26 @@ export async function scenarioJ(client) {
   if (taskRows.length !== 0) throw new ScenarioFailure('J', 'controlled task survived household cascade');
   const occRows = await q(client, SELECT_OCC_COUNT_BY_TASK_SQL, [SCEN.TASK_J]);
   if (!isCount(occRows, 0)) throw new ScenarioFailure('J', 'controlled occurrences survived household cascade');
+  // R2-03: row-level AFTER proof — the controlled identities are gone and
+  // the fixture rows survive with their expected identities (count-only
+  // verification cannot detect a same-count cascade corruption).
+  for (const [occId, label] of [[SCEN.OCC_J_1, 'OCC_J_1'], [SCEN.OCC_J_2, 'OCC_J_2']]) {
+    const after = await q(client, SELECT_OCC_IDENTITY_SQL, [occId]);
+    if (after.length !== 0) throw new ScenarioFailure('J', `controlled occurrence ${label} survived household cascade (row-level): ${JSON.stringify(after)}`);
+  }
+  for (const [hhId, label] of [[HOUSEHOLD_A, 'A'], [HOUSEHOLD_B, 'B']]) {
+    const hhAfter = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [hhId]);
+    if (hhAfter.length !== 1 || String(hhAfter[0].id ?? '') !== hhId) {
+      throw new ScenarioFailure('J', `fixture household ${label} corrupted by the cascade (row-level): ${JSON.stringify(hhAfter)}`);
+    }
+  }
+  const fixtureRows = await q(client, SELECT_OCC_IDENTITY_SQL, [OCC.A_FILTER_DONE]);
+  if (fixtureRows.length !== 1
+    || String(fixtureRows[0].id ?? '') !== OCC.A_FILTER_DONE
+    || String(fixtureRows[0].task_id ?? '') !== TASK.A_FILTER
+    || String(fixtureRows[0].household_id ?? '') !== HOUSEHOLD_A) {
+    throw new ScenarioFailure('J', `fixture occurrence A_FILTER_DONE corrupted by the cascade (row-level): ${JSON.stringify(fixtureRows)}`);
+  }
   const totalRows = await q(client, SELECT_OCC_TOTAL_SQL);
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('J', `fixture occurrence count changed after household cascade: ${JSON.stringify(totalRows)}`);
   const hhCountRows = await q(client, SELECT_HH_TOTAL_SQL);
@@ -635,9 +712,22 @@ export async function scenarioK(client) {
  * expected 23502 rejection; the executor's guaranteed ROLLBACK + complete
  * application-state restoration verification proves the valid insertion left
  * no residue.
+ *
+ * R2-03: the valid L insertion is proven row-level IN-TRANSACTION before the
+ * intended invalid statement executes — an executor that silently discarded
+ * the first insertion cannot pass this scenario.
  */
 export async function scenarioL(client) {
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_L, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_L, HOUSEHOLD_A]);
+  // R2-03: row-level ordering proof — the valid insertion persisted inside
+  // the transaction BEFORE the intended invalid statement was attempted.
+  const validRows = await q(client, SELECT_OCC_IDENTITY_SQL, [SCEN.OCC_L]);
+  if (validRows.length !== 1
+    || String(validRows[0].id ?? '') !== SCEN.OCC_L
+    || String(validRows[0].task_id ?? '') !== TASK.A_FILTER
+    || String(validRows[0].household_id ?? '') !== HOUSEHOLD_A) {
+    throw new ScenarioFailure('L', `valid L insertion not observable in-transaction before the intended invalid statement: ${JSON.stringify(validRows)}`);
+  }
   const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_L_FAIL, TASK.A_FILTER, '2026-04-17', null, null, SCEN.OP_L_FAIL, null]);
   if (!rejection.threw) throw new ScenarioFailure('L', 'unexpected success: NULL household_id accepted (not-null integrity missing)');
   // R1-04: structured identity required for the 23502 rejection — never
