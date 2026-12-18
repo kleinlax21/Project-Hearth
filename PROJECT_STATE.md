@@ -921,3 +921,32 @@ Robert paused automation on 2026-12-18 and delivered a manual handoff recording 
 ### Status
 
 - WP4A candidate prepared and statically verified; NOT independently approved. No live execution. WP4B (delete-behaviour verification of the new FKs) requires separate authorization and was NOT started.
+---
+
+## Stage 2A.1B-WP4B-1B — Occurrence-integrity verification runner (mock-only)
+
+**Date:** 2026-12-18 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `96226fb` (WP4B-1A-R1)
+**Scope:** WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY. **No live database was contacted; no Docker command was run; no migration was executed against a real database; no dependency changes; approved migration SQL is unchanged.** NO live verification is claimed.
+
+### What was built
+
+- `tools/migration-recovery/wp4/run-integrity-verification.mjs` — verification runner (`target-protection` / `preflight` / `all`; exit codes 0 success / 1 failed recorded checks / 2 invalid command, mirroring the WP2A/WP2B runners). Fail-closed mandatory preconditions (server identity, approved-assembly SHA-256 verification, fixture integrity, scenario-UUID validation) throw `MandatoryPreconditionError` BEFORE any migration invocation; the scenario stage stops at the first failed scenario/rollback failure; a saved PASS is finalized only after every planned phase completes with zero failed recorded checks. Injectable seams (`configureSeams`/`resetSeams`) preserve production defaults (real installed `drizzle-orm/node-postgres/migrator`, real pool factory, `wp4/evidence-wp4/` evidence root). No import-time side effects (child-process purity test).
+- `tools/migration-recovery/wp4/integrity-scenarios.mjs` — occurrence-integrity scenarios A–L, each executed in an isolated rolled-back transaction so every scenario observes fixture state. `classifyPgError`/`matchExpectedViolation` require the exact SQLSTATE AND composite-FK constraint identity (a bare SQLSTATE is never sufficient evidence); an unexpected outcome is recorded as a FAILURE — observation alone never constitutes success.
+- `tools/migration-recovery/wp4/integrity-catalog.mjs` — expected WP4 catalog shape (composite FKs, explicit indexes, pkey columns, `household_id` nullability) for source-vs-target comparison of type/nullability/defaults, composite-FK column ordering and referential actions, not mere counts.
+- `tools/migration-recovery/tests/wp4-integrity-verification.test.mjs` — 25 mocked regression tests (Node built-ins only) exercising the REAL runner, guards and approved migration SQL through the installed Drizzle migrator against a constraint-emulating mocked client: import-time purity/export surface, guard rejection matrix + cross-guard rejection, error classification, mandatory-precondition gating (migration provably never invoked), fail-closed scenario stop, CLI exit codes 0/1/2, evidence suppression + PASS/FAIL finalization, secret-free console/evidence.
+- `.gitignore` — narrow rule `/tools/migration-recovery/wp4/evidence-wp4/` (the runner's evidence root; never created by mock-only tests).
+- Docs updated: `docs/tickets.md`, `tools/migration-recovery/wp4/README.md`, `tools/migration-recovery/wp4/PREFLIGHT-NOTES.md`.
+
+### Scenario H precondition correction
+
+Scenario H (parent-task ownership reassignment rejected by `occurrences_task_household_fk`) had a precondition expecting THREE occurrences under `TASK.A_FILTER`. The pinned fixture carries exactly TWO (`OCC.A_FILTER_DONE`, `OCC.A_FILTER_PENDING`). Corrected to two in `integrity-scenarios.mjs`. Scenarios run in isolated rolled-back transactions, so each observes fixture state rather than any earlier scenario's insertion.
+
+### Regression results (mock-only)
+
+- `node --test tools/migration-recovery/tests/` — **327/327 PASS, exit 0** (302 preserved + 25 new in `tests/wp4-integrity-verification.test.mjs`).
+- `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**.
+- Approved migration SQL unchanged (tracked wp4 migration artifacts clean; pinned-hash preflight tests pass). No live database, no Docker, no dependency changes, no evidence writes from tests.
+
+### Status
+
+- WP4B-1B complete (self-verified; mock-only); NOT independently approved. NO live verification is claimed. WP4B-2 (live PostgreSQL verification against the proposed 5437 target) requires separate authorization and was NOT started.

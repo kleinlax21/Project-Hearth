@@ -8,6 +8,9 @@ Isolated copy of the WP3B schema (base 1e732e1) plus WP4A occurrence integrity. 
 - integrity.test.mjs — static regression test (Node built-ins only)
 - integrity-target-guard.mjs — WP4B-1A fail-closed target guard for the future WP4B-2 live target (validation-only; no DB client, no env reads, no connection)
 - integrity-candidate.mjs — WP4B-1A static candidate verification (`verifyIntegrityCandidate`) + owned-temp migration-prefix staging (`withStagedMigrationPrefix`)
+- integrity-catalog.mjs — WP4B-1B expected WP4 catalog shape (composite FKs, explicit indexes, pkey columns, `household_id` nullability) for source-vs-target comparison
+- integrity-scenarios.mjs — WP4B-1B occurrence-integrity scenarios A–L, each in an isolated rolled-back transaction; exact SQLSTATE + composite-FK identity classification
+- run-integrity-verification.mjs — WP4B-1B verification runner (`target-protection` / `preflight` / `all`; exit 0/1/2)
 - PREFLIGHT-NOTES.md — WP4B-1A preflight notes (pinned empirical values; deferred WP4B-1B/WP4B-2 decisions)
 - migrations/ — 0000–0002 copied byte-for-byte from wp3, plus generated 0003_occurrence_integrity
 
@@ -66,4 +69,17 @@ Preparation for the future WP4B-2 live occurrence-integrity verification. No dat
 - `../tests/wp4-integrity-preflight.test.mjs` — 92 focused regression tests; recovery suite 283/283, WP4 integrity 5/5, exit 0 both.
 - `PREFLIGHT-NOTES.md` — pinned empirical values and deferred WP4B-1B/WP4B-2 decisions.
 
-WP4B-1A is static/mock-only and NOT independently approved. Phase boundaries: WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. Neither has been started.
+WP4B-1A is static/mock-only and NOT independently approved.
+
+## WP4B-1B (2026-12-18, mock-only)
+
+Verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests. No database was probed, bound or connected; port 5437 remains a PROPOSED future allocation and nothing is listening because of it.
+
+- `run-integrity-verification.mjs` — subcommands `target-protection` (config-validation rejection matrix, zero connections), `preflight` (read-only identity + empty-database check) and `all`, mirroring the WP2A/WP2B exit-status contract (0 success / 1 failed recorded checks / 2 invalid command). Fail-closed mandatory preconditions (identity, approved-assembly SHA-256, fixture integrity, scenario UUIDs) throw `MandatoryPreconditionError` BEFORE any migration invocation; the scenario stage stops at the first failed scenario/rollback failure; a saved PASS is finalized only after every planned phase completes with zero failed recorded checks. Injectable seams preserve production defaults (real installed Drizzle migrator); no import-time side effects.
+- `integrity-scenarios.mjs` — occurrence-integrity scenarios A–L, each executed in an isolated rolled-back transaction so every scenario observes fixture state. `classifyPgError`/`matchExpectedViolation` require the exact SQLSTATE AND composite-FK constraint identity (a bare SQLSTATE is never sufficient); an unexpected outcome is recorded as a FAILURE — observation alone never constitutes success.
+- `integrity-catalog.mjs` — expected WP4 catalog shape for source-vs-target comparison of type/nullability/defaults, composite-FK column ordering and referential actions, not mere counts.
+- `../tests/wp4-integrity-verification.test.mjs` — 25 mocked regression tests (Node built-ins only) exercising the REAL runner, guards and approved migration SQL through the installed Drizzle migrator against a constraint-emulating mocked client.
+- Scenario H precondition corrected during this work package: the deterministic fixture carries exactly TWO occurrences under `TASK.A_FILTER` (`OCC.A_FILTER_DONE`, `OCC.A_FILTER_PENDING`); the precondition had expected three.
+- Regression: `node --test tools/migration-recovery/tests/` — 327/327 PASS, exit 0 (302 preserved + 25 new); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — 5/5 PASS, exit 0. Mock-only: NO live verification is claimed; approved migration SQL unchanged.
+
+Phase boundaries: WP4B-1B = this mock-only verification runner (complete, self-verified, NOT independently approved); WP4B-2 = separately authorized live PostgreSQL verification (NOT started).

@@ -1,6 +1,6 @@
 # WP4B-1A Preflight Notes
 
-Status: WP4B-1A-R1 COMPLETE (static/mock-only verification). WP4B-1A completed its initial implementation and independent Codex review (verdict: CORRECTION REQUIRED); the three findings (WP4B-1A-R1-01/-02/-03) were corrected in this revision (see "Independent review corrections" below). Phase boundaries (corrected): WP4B-1A = static target guard, candidate verification and staging; WP4B-1A-R1 = bounded independent-review corrections; WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. WP4B-1B and WP4B-2 have NOT been started. No database was
+Status: WP4B-1A-R1 COMPLETE (static/mock-only verification). WP4B-1A completed its initial implementation and independent Codex review (verdict: CORRECTION REQUIRED); the three findings (WP4B-1A-R1-01/-02/-03) were corrected in this revision (see "Independent review corrections" below). Phase boundaries (corrected): WP4B-1A = static target guard, candidate verification and staging; WP4B-1A-R1 = bounded independent-review corrections; WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. WP4B-1B is COMPLETE (mock-only, self-verified — see "WP4B-1B status" below); WP4B-2 has NOT been started. No database was
 probed, bound, or connected in this work package. Port 5437 is a PROPOSED
 future allocation; nothing is reserved or listening because of it.
 
@@ -100,3 +100,16 @@ static/mock-only; no database is contacted by any test in this revision.
    hearth-migration-integrity-test, host port 5437 bound to localhost only)
    and a HEARTH_MIGRATION_INTEGRITY_TEST_URL secret handle; nothing of that
    exists yet.
+
+## WP4B-1B status (2026-12-18, mock-only)
+
+WP4B-1B is COMPLETE as a mock-only work package (self-verified, NOT independently approved). It implements the verification runner (`run-integrity-verification.mjs`), occurrence-integrity scenarios A–L (`integrity-scenarios.mjs`), catalog-shape comparison (`integrity-catalog.mjs`), evidence handling and 25 mocked regression tests (`../tests/wp4-integrity-verification.test.mjs`). NO database was probed, bound or connected; NO live verification is claimed. Regression: recovery suite 327/327, WP4 integrity 5/5, both exit 0; approved migration SQL unchanged.
+
+How the deferred decisions above were addressed in WP4B-1B (mocked):
+
+1. Scenario H / FK identity — `classifyPgError` + `matchExpectedViolation` require the exact SQLSTATE AND composite-FK constraint identity (constraint name, table, column order); a bare 23503 is not sufficient evidence. The scenario H precondition was corrected to the fixture's actual TWO occurrences under `TASK.A_FILTER` (it had expected three).
+2. Scenarios I/J unexpected outcomes — an unexpected outcome is recorded as a FAILURE and the scenario stage stops (fail-closed); observation alone never constitutes success (regression-tested via fault injection).
+3. Catalog verification — `integrity-catalog.mjs` compares source-vs-target type/nullability/defaults, composite-FK column ordering, referential actions and backing unique indexes, not mere counts.
+4. Live run order — the runner's `all` workflow applies the approved staged prefixes in order (0000 → 0001 → 0002 → full assembly) and captures the pre/post-integrity catalog around 0003; the LIVE run against a real target remains WP4B-2.
+5. Live credential handling — deferred to WP4B-2 (the runner already redacts registered credentials in console/evidence; the live connection-properties path is not exercised by mock-only tests).
+6. WP4B-2 docker-compose service + secret handle — deferred; nothing of that exists or was created here.
