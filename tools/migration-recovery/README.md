@@ -881,3 +881,25 @@ The target is now populated. The mandatory empty-database precondition therefore
 
 - Container `hearth-migration-backfill-test` left running (healthy) with its database and anonymous volume preserved for Codex independent review. No teardown, deletion, reset or `down` was performed; destructive removal requires separate explicit product-owner approval.
 - Evidence preserved under the gitignored `tools/migration-recovery/evidence-wp3/` root; the WP2B `evidence-wp2b/` and WP2A `evidence/` locations were untouched.
+
+---
+
+# Stage 2A.1B-WP4A.1 — Migration recovery checkout reproducibility
+
+**Date:** 2026-12-18 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `81b42e5` (WP4A — APPROVED by Codex independent review)
+
+## Defect WP4A.1-01 (checkout line-ending conversion)
+
+The approved recovery workflows verify SHA-256 hashes calculated from the actual bytes of the migration files. The machine configuration `core.autocrlf=true` (system Git config) with no `.gitattributes` policy caused Git's checkout filter to convert the 21 approved migration-recovery artifacts to CRLF on checkout, altering the approved hashes (e.g. `0003_occurrence_integrity.sql` 651 LF bytes → 654 CRLF bytes). The raw committed blobs and the current working-tree files are LF and byte-identical (21/21, verified via binary-safe `git cat-file blob HEAD:` comparison); the defect was in future checkout behaviour. An earlier claim that the committed blobs contain CRLF was incorrect and is corrected here.
+
+## Fix
+
+`tools/migration-recovery/.gitattributes` — six narrowly scoped patterns (`migrations/*.sql`, `migrations/meta/*.json`, and the same two for `wp3/` and `wp4/`) pinning `text eol=lf` for exactly the 21 approved artifacts. Patterns are relative to the file's directory. Scope is deliberately narrow: active application migrations, application source, evidence directories and all other files are NOT covered. No Git configuration change; no renormalization required (committed blobs are already LF).
+
+## Verification (2026-12-18)
+
+- Baseline (reproduced read-only before the fix): 21/21 working-tree files byte-identical to raw committed blobs; 21/21 differ under the checkout filter (`git cat-file --filters`).
+- `git check-attr`: 21/21 protected files `text=set` / `eol=lf`; 8/8 representative excluded paths (recovery workspace sources, evidence JSON, active migrations/journal, application source) remain `unspecified`.
+- Disposable fixture matrix (fresh clones into empty destinations; process-scoped `git -c core.autocrlf` overrides only): positive fixture WITH the policy → 0/21 mismatches under true/false/input; negative control WITHOUT the policy → 21/21 CRLF conversions and 9 approved-hash mismatches under `autocrlf=true` (original defect reproduced and detected), 0/21 under false/input. Fixtures deleted after verification.
+- Binary-safe Buffer comparisons throughout (Node `execFileSync`; no PowerShell text pipelines).
+- Regression: `node --test tools/migration-recovery/tests/` — **191/191 PASS, exit 0** (184 preserved + 7 new in `tests/checkout-reproducibility.test.mjs`, which embeds the four complete approved SHA-256 values); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**. No database, no Docker, no dependency changes.

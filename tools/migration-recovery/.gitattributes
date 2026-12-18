@@ -1,0 +1,16 @@
+# WP4A.1 — deterministic checkout for approved migration recovery artifacts.
+# Approved recovery workflows verify SHA-256 hashes of the actual migration
+# file contents. With core.autocrlf=true (or any other setting), Git's
+# checkout filter would convert these text files to CRLF in the working tree,
+# changing the approved hashes. These patterns pin LF working-tree bytes for
+# the three approved isolated migration assemblies only. Patterns are relative
+# to this file's directory and are deliberately narrow: active application
+# migrations, application source, evidence directories and all other files
+# are intentionally NOT covered. Committed blobs are already LF, so this
+# policy requires no renormalization of existing content.
+migrations/*.sql text eol=lf
+migrations/meta/*.json text eol=lf
+wp3/migrations/*.sql text eol=lf
+wp3/migrations/meta/*.json text eol=lf
+wp4/migrations/*.sql text eol=lf
+wp4/migrations/meta/*.json text eol=lf
