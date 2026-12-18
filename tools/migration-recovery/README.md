@@ -903,3 +903,26 @@ The approved recovery workflows verify SHA-256 hashes calculated from the actual
 - Disposable fixture matrix (fresh clones into empty destinations; process-scoped `git -c core.autocrlf` overrides only): positive fixture WITH the policy → 0/21 mismatches under true/false/input; negative control WITHOUT the policy → 21/21 CRLF conversions and 9 approved-hash mismatches under `autocrlf=true` (original defect reproduced and detected), 0/21 under false/input. Fixtures deleted after verification.
 - Binary-safe Buffer comparisons throughout (Node `execFileSync`; no PowerShell text pipelines).
 - Regression: `node --test tools/migration-recovery/tests/` — **191/191 PASS, exit 0** (184 preserved + 7 new in `tests/checkout-reproducibility.test.mjs`, which embeds the four complete approved SHA-256 values); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**. No database, no Docker, no dependency changes.
+
+---
+
+# Stage 2A.1B-WP4B-1A — Integrity target guard, static candidate verification, migration-prefix staging
+
+**Date:** 2026-12-18 · **Branch:** `stage-2a-maintenance-inventory` · **Base HEAD:** `f910a3a` (WP4A.1 — checkout reproducibility, self-verified)
+
+## Scope (static/mock-only)
+
+Preparation for the future WP4B-2 live occurrence-integrity verification. No database was probed, bound or connected; port 5437 is a PROPOSED future allocation and nothing is reserved or listening because of it.
+
+- `wp4/integrity-target-guard.mjs` — fail-closed validation of the future live target identity (`hearth_integrity_test@127.0.0.1:5437/hearth_migration_integrity_test`, env `HEARTH_MIGRATION_INTEGRITY_TEST_URL`). Validates the RAW input structure before parsed components because Node's WHATWG URL parser erases zero-padded ports (":05437" → "5437"), whitespace, control characters and trailing `?`/`#` delimiters. 14 typed rejection reason codes; error messages never reproduce the supplied input; credentials decode exactly once; no fallback to any other Hearth target configuration.
+- `wp4/integrity-candidate.mjs` — `verifyIntegrityCandidate()` checks the approved four-file assembly against independently pinned SHA-256 values (4 SQL + 4 snapshots), exact journal expectations (all four `breakpoints` strict boolean `true`), the snapshot id/prevId chain (root prevId is the zero-UUID STRING) and the actual installed Drizzle reader (`sql.length` 36/11/5/4; `bps === true`; `folderMillis` === journal `when`; `hash` === SHA-256 of SQL bytes). `withStagedMigrationPrefix(1|2|3)` stages byte-identical prefixes in an exclusively owned temporary directory, validates them with the installed reader and guarantees cleanup on every path — including falsy caller rejections (`null`/`false`/`0`/`''`), which are tracked with explicit flags, never truthiness.
+- `tests/wp4-integrity-preflight.test.mjs` — 92 focused regression tests (Node built-ins only): protected target ports 5432–5436 rejection, malformed/ambiguous URL rejection, zero-padded port, whitespace/control characters, empty `?`/`#`, percent-encoding edge cases, credential decode-once and no leakage, corrupted variants built exclusively from disposable temp copies, staged-prefix byte preservation, temp cleanup on success and failure, no false PASS.
+- `wp4/PREFLIGHT-NOTES.md` — deferred WP4B-1B/WP4B-2 decisions.
+
+## Verification (2026-12-18)
+
+- `node --test tools/migration-recovery/tests/` — **283/283 PASS, exit 0** (191 preserved + 92 new).
+- `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**.
+- Approved migration artifacts unchanged (pinned hashes re-verified by the new preservation test). No live database contacted, no Docker commands, no dependency changes.
+
+WP4B-1A is NOT independently approved; this record documents self-verification only. WP4B-1B (live target preparation) and WP4B-2 (live occurrence-integrity verification) require separate authorization and were NOT started.

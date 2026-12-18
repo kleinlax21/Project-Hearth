@@ -6,6 +6,9 @@ Isolated copy of the WP3B schema (base 1e732e1) plus WP4A occurrence integrity. 
 - schema.ts — copy of the WP3B isolated schema with the WP4A edits applied
 - drizzle.config.ts — local config (schema ./schema.ts, out ./migrations, postgresql, no credentials)
 - integrity.test.mjs — static regression test (Node built-ins only)
+- integrity-target-guard.mjs — WP4B-1A fail-closed target guard for the future WP4B-2 live target (validation-only; no DB client, no env reads, no connection)
+- integrity-candidate.mjs — WP4B-1A static candidate verification (`verifyIntegrityCandidate`) + owned-temp migration-prefix staging (`withStagedMigrationPrefix`)
+- PREFLIGHT-NOTES.md — WP4B-1A preflight notes (pinned empirical values; deferred WP4B-1B/WP4B-2 decisions)
 - migrations/ — 0000–0002 copied byte-for-byte from wp3, plus generated 0003_occurrence_integrity
 
 ## Generate
@@ -53,3 +56,14 @@ Delete-behaviour verification of the new FKs belongs to WP4B and requires
 separate authorization.
 
 WP4B is pending separate live authorization. WP5 active drift is deferred.
+
+## WP4B-1A preflight (2026-12-18, static/mock-only)
+
+Preparation for the future WP4B-2 live occurrence-integrity verification. No database was probed, bound or connected; port 5437 is a PROPOSED future allocation.
+
+- `integrity-target-guard.mjs` — fail-closed validation of the future live target identity (`hearth_integrity_test@127.0.0.1:5437/hearth_migration_integrity_test`, env `HEARTH_MIGRATION_INTEGRITY_TEST_URL`). 14 typed rejection reason codes; the raw input structure is validated BEFORE parsed components because the Node WHATWG URL parser erases zero-padded ports, whitespace, control characters and trailing `?`/`#`; credentials decode exactly once; error messages never reproduce the supplied input; no fallback to development/standard-test/WP2A/WP2B/WP3B configuration.
+- `integrity-candidate.mjs` — `verifyIntegrityCandidate()` verifies the approved assembly against independently pinned SHA-256 values (4 SQL + 4 snapshots), exact journal expectations (all four `breakpoints` strict boolean `true`), the snapshot id/prevId chain (root prevId is the zero-UUID STRING) and the actual installed Drizzle reader (`sql.length` 36/11/5/4; `bps === true`). `withStagedMigrationPrefix(1|2|3)` stages byte-identical prefixes in an exclusively owned temporary directory with cleanup guaranteed on every path, including falsy caller rejections.
+- `../tests/wp4-integrity-preflight.test.mjs` — 92 focused regression tests; recovery suite 283/283, WP4 integrity 5/5, exit 0 both.
+- `PREFLIGHT-NOTES.md` — pinned empirical values and deferred WP4B-1B/WP4B-2 decisions.
+
+WP4B-1A is static/mock-only and NOT independently approved. WP4B-1B (live target preparation) and WP4B-2 (live occurrence-integrity verification) require separate authorization and were NOT started.
