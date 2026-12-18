@@ -21,7 +21,7 @@
  * This module never connects on its own, never reads process.env and has no
  * import-time side effects.
  */
-import { redactSensitive, describeThrown } from '../safe-report.mjs';
+import { redactSensitive } from '../safe-report.mjs';
 import { captureAllRows } from '../run-upgrade-verification.mjs';
 import {
   EXPECTED_OCCURRENCE_OWNERSHIP,
@@ -102,6 +102,76 @@ export class ScenarioFailure extends Error {
     this.name = 'ScenarioFailure';
     this.scenarioId = id;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Explicit operation-rejection attribution (WP4B-1B-R1 follow-up — Codex
+// review of f467fd1).
+//
+// Only a rejection CAUGHT AT THE INTENDED OPERATION may contribute
+// observedViolation. The expected-rejection scenario functions (B–H, L)
+// capture that rejection with EXPLICIT throw detection (never truthiness)
+// and, when it does not match the approved expectation, throw an EXPLICITLY
+// TAGGED failure carrying the raw rejected value as `cause`. executeScenario
+// attributes observedViolation only from tagged failures: BEGIN,
+// setup/precondition, outcome-validation and ROLLBACK failures never
+// contribute — there the operation identity was not observed.
+// ---------------------------------------------------------------------------
+
+const OPERATION_REJECTION = Symbol('hearth.wp4b.operation-rejection');
+
+/** True when a thrown value is an explicitly tagged operation rejection. */
+function isOperationRejection(value) {
+  return value !== null && typeof value === 'object' && value[OPERATION_REJECTION] === true;
+}
+
+/**
+ * Run the intended operation and capture its rejection with EXPLICIT throw
+ * detection: a thrown null/undefined/false/0/'' is a REJECTION, never a
+ * resolved operation. The `threw` sentinel — not truthiness — distinguishes
+ * the two, so a falsy rejection is never misreported as "unexpected success".
+ */
+async function captureOperationRejection(client, text, params) {
+  let threw = false;
+  let value;
+  try {
+    await q(client, text, params);
+  } catch (err) {
+    threw = true;
+    value = err;
+  }
+  return { threw, value };
+}
+
+/**
+ * Explicit tagged failure for a rejection observed at the intended operation
+ * (the mismatch case). The tag is the only basis on which executeScenario
+ * attributes observedViolation; the raw rejected value travels as `cause`
+ * and is classified STRUCTURALLY — its message is never persisted.
+ */
+function taggedOperationRejection(id, message, operationValue) {
+  const failure = new ScenarioFailure(id, message, { cause: operationValue });
+  Object.defineProperty(failure, OPERATION_REJECTION, {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  return failure;
+}
+
+/**
+ * Controlled, SAFE phase-specific diagnostic (WP4B-1B-R1 follow-up).
+ * Failures raised by this module (ScenarioFailure) keep their controlled
+ * message; any other thrown value — a raw driver error, a falsy value — is
+ * reduced to a phase description. Raw driver messages are NEVER persisted or
+ * printed; only safe structured identity fields are recorded.
+ */
+function phaseDiagnostic(value, phase) {
+  if (value instanceof ScenarioFailure) {
+    return redactSensitive(value.message);
+  }
+  return `${phase} phase failure (non-controlled thrown value; raw value not persisted)`;
 }
 
 /**
@@ -384,22 +454,20 @@ export async function scenarioA(client) {
 
 /** B: NULL household_id insertion is rejected with SQLSTATE 23502. */
 export async function scenarioB(client) {
-  let failure = null;
-  try {
-    await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_B, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_B, null]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('B', 'unexpected success: NULL household_id accepted after 0003');
+  // Explicit throw detection: a falsy rejection (null/undefined/false/0/'')
+  // is a REJECTION — never misread as "unexpected success" via truthiness.
+  const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_B, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_B, null]);
+  if (!rejection.threw) throw new ScenarioFailure('B', 'unexpected success: NULL household_id accepted after 0003');
   // R1-04: 23502 on task_occurrences.household_id requires the STRUCTURED
   // identity fields (table + column) — never substring matching.
-  const m = matchExpectedViolation(failure, {
+  const m = matchExpectedViolation(rejection.value, {
     sqlstate: '23502',
     table: 'task_occurrences',
     column: 'household_id',
   });
-  if (!m.ok) throw new ScenarioFailure('B', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('B', failure);
+  // Explicit tagged failure — the only shape that contributes observedViolation.
+  if (!m.ok) throw taggedOperationRejection('B', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('B', rejection.value);
 }
 
 /** C: nonexistent household_id insertion is rejected with SQLSTATE 23503. */
@@ -408,21 +476,16 @@ export async function scenarioC(client) {
   if (taskRows.length !== 1) throw new ScenarioFailure('C', 'precondition failure: fixture task A_FILTER missing');
   const hhRows = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [SCEN.HH_NONEXISTENT]);
   if (hhRows.length !== 0) throw new ScenarioFailure('C', 'precondition failure: the deliberately nonexistent household is present');
-  let failure = null;
-  try {
-    await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_C, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_C, SCEN.HH_NONEXISTENT]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('C', 'unexpected success: nonexistent household_id accepted');
-  const m = matchExpectedViolation(failure, {
+  const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_C, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_C, SCEN.HH_NONEXISTENT]);
+  if (!rejection.threw) throw new ScenarioFailure('C', 'unexpected success: nonexistent household_id accepted');
+  const m = matchExpectedViolation(rejection.value, {
     sqlstate: '23503',
     constraintNames: ['occurrences_household_fk', 'occurrences_task_household_fk'],
   });
-  // Follow-up: the cause chain preserves the OBSERVED identity when the
-  // actual rejection does not match the approved expectation.
-  if (!m.ok) throw new ScenarioFailure('C', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('C', failure);
+  // Follow-up: the explicit tagged failure preserves the OBSERVED identity
+  // when the actual rejection does not match the approved expectation.
+  if (!m.ok) throw taggedOperationRejection('C', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('C', rejection.value);
 }
 
 /** D: cross-household occurrence insertion is rejected deterministically. */
@@ -431,16 +494,11 @@ export async function scenarioD(client) {
   if (taskRows.length !== 1) throw new ScenarioFailure('D', 'precondition failure: fixture task A_FILTER missing');
   const hhRows = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [HOUSEHOLD_B]);
   if (hhRows.length !== 1) throw new ScenarioFailure('D', 'precondition failure: household B missing');
-  let failure = null;
-  try {
-    await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_D, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_D, HOUSEHOLD_B]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('D', 'unexpected success: cross-household occurrence accepted');
-  const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('D', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('D', failure);
+  const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_D, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_D, HOUSEHOLD_B]);
+  if (!rejection.threw) throw new ScenarioFailure('D', 'unexpected success: cross-household occurrence accepted');
+  const m = matchExpectedViolation(rejection.value, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
+  if (!m.ok) throw taggedOperationRejection('D', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('D', rejection.value);
 }
 /** E: cross-household occurrence ownership update is rejected deterministically. */
 export async function scenarioE(client) {
@@ -450,16 +508,11 @@ export async function scenarioE(client) {
     || String(rows[0].household_id ?? '') !== HOUSEHOLD_A) {
     throw new ScenarioFailure('E', 'precondition failure: occurrence A_FILTER_DONE not in the expected pre-update state');
   }
-  let failure = null;
-  try {
-    await q(client, UPDATE_OCC_HOUSEHOLD_SQL, [HOUSEHOLD_B, OCC.A_FILTER_DONE]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('E', 'unexpected success: cross-household ownership update accepted');
-  const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('E', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('E', failure);
+  const rejection = await captureOperationRejection(client, UPDATE_OCC_HOUSEHOLD_SQL, [HOUSEHOLD_B, OCC.A_FILTER_DONE]);
+  if (!rejection.threw) throw new ScenarioFailure('E', 'unexpected success: cross-household ownership update accepted');
+  const m = matchExpectedViolation(rejection.value, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
+  if (!m.ok) throw taggedOperationRejection('E', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('E', rejection.value);
 }
 
 /** F: cross-household task reassignment is rejected deterministically. */
@@ -470,16 +523,11 @@ export async function scenarioF(client) {
     || String(rows[0].household_id ?? '') !== HOUSEHOLD_A) {
     throw new ScenarioFailure('F', 'precondition failure: occurrence A_FILTER_DONE not in the expected pre-update state');
   }
-  let failure = null;
-  try {
-    await q(client, UPDATE_OCC_TASK_SQL, [TASK.B_FILTER, OCC.A_FILTER_DONE]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('F', 'unexpected success: cross-household task reassignment accepted');
-  const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('F', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('F', failure);
+  const rejection = await captureOperationRejection(client, UPDATE_OCC_TASK_SQL, [TASK.B_FILTER, OCC.A_FILTER_DONE]);
+  if (!rejection.threw) throw new ScenarioFailure('F', 'unexpected success: cross-household task reassignment accepted');
+  const m = matchExpectedViolation(rejection.value, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
+  if (!m.ok) throw taggedOperationRejection('F', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('F', rejection.value);
 }
 
 /** G: nonexistent recurring task reference is rejected with SQLSTATE 23503. */
@@ -488,19 +536,14 @@ export async function scenarioG(client) {
   if (taskRows.length !== 0) throw new ScenarioFailure('G', 'precondition failure: the deliberately nonexistent task is present');
   const hhRows = await q(client, SELECT_HOUSEHOLD_BY_ID_SQL, [HOUSEHOLD_A]);
   if (hhRows.length !== 1) throw new ScenarioFailure('G', 'precondition failure: household A missing');
-  let failure = null;
-  try {
-    await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_G, SCEN.TASK_NONEXISTENT, '2026-04-16', null, null, SCEN.OP_G, HOUSEHOLD_A]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('G', 'unexpected success: nonexistent task_id accepted');
-  const m = matchExpectedViolation(failure, {
+  const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_G, SCEN.TASK_NONEXISTENT, '2026-04-16', null, null, SCEN.OP_G, HOUSEHOLD_A]);
+  if (!rejection.threw) throw new ScenarioFailure('G', 'unexpected success: nonexistent task_id accepted');
+  const m = matchExpectedViolation(rejection.value, {
     sqlstate: '23503',
     constraintNames: ['task_occurrences_task_id_recurring_tasks_id_fk', 'occurrences_task_household_fk'],
   });
-  if (!m.ok) throw new ScenarioFailure('G', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('G', failure);
+  if (!m.ok) throw taggedOperationRejection('G', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('G', rejection.value);
 }
 
 /**
@@ -520,16 +563,11 @@ export async function scenarioH(client) {
   // isolated, rolled-back transactions (executeScenario), so this precondition
   // observes the fixture state, not any earlier scenario's insertion.
   if (!isCount(countRows, 2)) throw new ScenarioFailure('H', 'precondition failure: expected two occurrences under task A_FILTER');
-  let failure = null;
-  try {
-    await q(client, UPDATE_TASK_HH_SQL, [HOUSEHOLD_B, TASK.A_FILTER]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('H', 'unexpected success: parent task ownership reassignment accepted');
-  const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('H', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('H', failure);
+  const rejection = await captureOperationRejection(client, UPDATE_TASK_HH_SQL, [HOUSEHOLD_B, TASK.A_FILTER]);
+  if (!rejection.threw) throw new ScenarioFailure('H', 'unexpected success: parent task ownership reassignment accepted');
+  const m = matchExpectedViolation(rejection.value, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
+  if (!m.ok) throw taggedOperationRejection('H', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('H', rejection.value);
 }
 /**
  * I: existing task deletion cascades to its occurrences (approved baseline
@@ -600,22 +638,17 @@ export async function scenarioK(client) {
  */
 export async function scenarioL(client) {
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_L, TASK.A_FILTER, '2026-04-16', null, null, SCEN.OP_L, HOUSEHOLD_A]);
-  let failure = null;
-  try {
-    await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_L_FAIL, TASK.A_FILTER, '2026-04-17', null, null, SCEN.OP_L_FAIL, null]);
-  } catch (err) {
-    failure = err;
-  }
-  if (!failure) throw new ScenarioFailure('L', 'unexpected success: NULL household_id accepted (not-null integrity missing)');
+  const rejection = await captureOperationRejection(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_L_FAIL, TASK.A_FILTER, '2026-04-17', null, null, SCEN.OP_L_FAIL, null]);
+  if (!rejection.threw) throw new ScenarioFailure('L', 'unexpected success: NULL household_id accepted (not-null integrity missing)');
   // R1-04: structured identity required for the 23502 rejection — never
   // substring matching.
-  const m = matchExpectedViolation(failure, {
+  const m = matchExpectedViolation(rejection.value, {
     sqlstate: '23502',
     table: 'task_occurrences',
     column: 'household_id',
   });
-  if (!m.ok) throw new ScenarioFailure('L', `unexpected rejection identity: ${m.detail}`, { cause: failure });
-  return rejectionOutcome('L', failure);
+  if (!m.ok) throw taggedOperationRejection('L', `unexpected rejection identity: ${m.detail}`, rejection.value);
+  return rejectionOutcome('L', rejection.value);
 }
 
 // R1-04: every rejection-expecting scenario carries its STRUCTURED expected
@@ -644,6 +677,11 @@ export const SCENARIOS = Object.freeze([
  * ScenarioFailure, the underlying error is preserved as `cause`; classification
  * walks that chain so the structured identity fields come from the operation
  * itself — never from an expectation.
+ *
+ * Follow-up (Codex review of f467fd1): returns the structured identity fields
+ * when an identity WAS observed somewhere in the chain, otherwise null — an
+ * all-null identity is never fabricated where none was observed. Only
+ * explicitly tagged operation rejections reach classification.
  */
 function classifyObservedViolation(value) {
   let current = value;
@@ -651,13 +689,15 @@ function classifyObservedViolation(value) {
     const classified = classifyPgError(current);
     if (classified.sqlstate !== null || classified.constraint !== null
       || classified.table !== null || classified.column !== null) {
-      return classified;
+      return identityFieldsOf(classified);
     }
     const cause = current instanceof Error ? current.cause : undefined;
     if (cause === undefined || cause === null) break;
     current = cause;
   }
-  return classifyPgError(value);
+  // No identity field was observed anywhere in the chain — the operation
+  // identity was NOT observed; keep null (never fabricate an identity).
+  return null;
 }
 
 /**
@@ -684,12 +724,15 @@ function classifyObservedViolation(value) {
  * wrong-scenario, false or incomplete outcome is a scenario FAILURE — a
  * no-op scenario can never masquerade as success. For expected rejections the
  * OBSERVED identity fields come from the actual operation's outcome and are
- * kept SEPARATE from the approved expectation; only when the scenario fn
- * itself throws is a violation classified from its error/cause chain, so
- * setup and ROLLBACK errors are never classified as the intended operation.
- * Only safe structured identity fields are recorded — never raw database
- * messages. Dual failures preserve BOTH sanitized diagnostics
- * (scenarioError + rollbackError), including falsy operation failures.
+ * kept SEPARATE from the approved expectation. Attribution is EXPLICIT (Codex
+ * review of f467fd1): observedViolation is classified ONLY from an operation
+ * rejection TAGGED by the scenario fn (caught at the intended operation,
+ * including mismatches); BEGIN, setup/precondition, outcome-validation and
+ * ROLLBACK failures keep it null — there the operation identity was not
+ * observed. Only safe structured identity fields are recorded — raw driver
+ * messages are NEVER persisted; scenarioError and rollbackError are controlled,
+ * phase-specific diagnostics (including falsy throws). Dual failures preserve
+ * BOTH diagnostics.
  */
 export async function executeScenario(client, scenario) {
   // Before-capture runs outside any scenario transaction (autocommit). If the
@@ -700,9 +743,12 @@ export async function executeScenario(client, scenario) {
   // masquerade as success.
   let scenarioErrored = false;
   let scenarioError;
-  // Follow-up: ONLY errors escaping the scenario fn itself are ever classified
-  // as the intended operation's violation identity — never setup-side or
-  // ROLLBACK errors surfaced through the generic scenario error slot.
+  // Follow-up (Codex review of f467fd1): attribution is EXPLICIT — only an
+  // operation rejection TAGGED by the scenario fn (caught at the intended
+  // operation) is ever classified as the intended operation's violation
+  // identity. BEGIN, setup/precondition, outcome-validation and ROLLBACK
+  // failures surface through the generic scenario error slot but never
+  // contribute observedViolation.
   let fnErrored = false;
   let fnError;
   let beganTransaction = false;
@@ -727,8 +773,9 @@ export async function executeScenario(client, scenario) {
       // masquerade as success via a healthy restoration comparison.
       scenarioErrored = true;
       scenarioError = fnError;
-      // Preserve a well-formed observed identity the outcome actually carried.
-      observedViolation = outcomeIdentityFields(outcome);
+      // Outcome validation failed: no operation identity is attributed —
+      // observedViolation stays null. A malformed outcome never fabricates
+      // an observed identity (Codex review of f467fd1).
     } else if (expectsExpectedRejection(scenario)) {
       // Successful expected rejection: retain the OBSERVED identity the actual
       // operation produced (never reconstructed from the expectation).
@@ -763,17 +810,20 @@ export async function executeScenario(client, scenario) {
         detail: ok ? 'complete application state identical before/after rollback' : 'application state changed despite rollback',
       };
     } catch (err) {
-      restorationError = describeThrown(err);
+      restorationError = phaseDiagnostic(err, 'restoration');
       if (!scenarioErrored) {
         scenarioErrored = true;
         scenarioError = err;
       }
     }
   }
-  // Follow-up: violation identity is classified ONLY from the scenario fn's own
-  // error chain (cause walking), never from ROLLBACK or restoration errors.
-  if (fnErrored && observedViolation === null) {
-    observedViolation = identityFieldsOf(classifyObservedViolation(fnError));
+  // Follow-up (Codex review of f467fd1): attribution is EXPLICIT — only an
+  // operation rejection TAGGED by the scenario fn contributes observed
+  // violation identity (including mismatches). classifyObservedViolation
+  // returns null when no identity field was observed, so BEGIN, setup/
+  // precondition, outcome-validation and ROLLBACK failures keep it null.
+  if (fnErrored && observedViolation === null && isOperationRejection(fnError)) {
+    observedViolation = classifyObservedViolation(fnError);
   }
   // Explicit success contract: every failure dimension must be absent and the
   // restoration comparison must have actually run and observed identity. An
@@ -783,14 +833,15 @@ export async function executeScenario(client, scenario) {
     id: scenario.id,
     label: scenario.label,
     ok,
-    scenarioError: scenarioErrored ? describeThrown(scenarioError) : null,
+    scenarioError: scenarioErrored ? phaseDiagnostic(scenarioError, 'operation') : null,
     observedViolation,
     expectedViolation: scenario.expectedViolation ?? null,
     rollbackFailed,
-    // Follow-up: dual failures preserve BOTH sanitized diagnostics — the
-    // operation failure (scenarioError) AND the ROLLBACK failure, including
-    // falsy operation failures (describeThrown covers null/undefined/false/0/'').
-    rollbackError: rollbackFailed ? describeThrown(rollbackError) : null,
+    // Follow-up: dual failures preserve BOTH controlled, phase-specific
+    // diagnostics — the operation failure (scenarioError) AND the ROLLBACK
+    // failure (rollbackError), including falsy operation failures. Raw
+    // driver messages are never persisted (phaseDiagnostic).
+    rollbackError: rollbackFailed ? phaseDiagnostic(rollbackError, 'rollback') : null,
     restoration,
     restorationError,
   };

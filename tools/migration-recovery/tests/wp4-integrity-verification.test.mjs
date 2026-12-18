@@ -313,6 +313,11 @@ function integrityMock(options = {}) {
     // Follow-up fault: the FIRST task_occurrences INSERT is rejected (used to
     // exercise the fixture-phase failure/discard paths).
     failFirstOccurrenceInsert = false,
+    // Follow-up fault hook (Codex review of f467fd1): a predicate invoked for
+    // EVERY query BEFORE any handling; returning undefined means "no fault",
+    // any other value (including falsy) is thrown. Lets probes target one
+    // specific statement deterministically (e.g. scenario B's BEGIN).
+    queryFault = null,
   } = options;
 
   // Follow-up fault hook: the composite FK's reported constraint name.
@@ -506,6 +511,13 @@ function integrityMock(options = {}) {
       // Strip leading `--` comment headers so routing sees the first statement.
       const lower = stripLeadingSqlComments(text).toLowerCase().trim();
       state.queries.push(lower);
+
+      // Follow-up fault hook (probes): invoked for every query before any
+      // handling; undefined = no fault, any other value is thrown.
+      if (options.queryFault) {
+        const fault = options.queryFault(lower, params);
+        if (fault !== undefined) throw fault;
+      }
 
       // Transaction control (Drizzle session.transaction issues begin/commit/
       // rollback as bare statements). BEGIN snapshots the complete row state so
@@ -1492,9 +1504,9 @@ test('R1-02: a setup failure is recorded as a failure, never confused with an ex
   });
   assert.equal(result.ok, false);
   assert.ok(result.scenarioError.includes('setup precondition failure'));
-  // No PostgreSQL violation identity was observed — the failure is never
-  // reconstructed as one.
-  assert.equal(result.observedViolation.sqlstate, null);
+  // No operation identity was observed — the intended operation never ran, so
+  // observedViolation stays null: never reconstructed, never all-null.
+  assert.equal(result.observedViolation, null);
   assert.equal(result.expectedViolation.sqlstate, '23503');
 });
 
@@ -2002,12 +2014,16 @@ test('R1-follow-up: dual operation+ROLLBACK failures preserve both diagnostics, 
     });
     assert.equal(result.ok, false);
     assert.equal(result.rollbackFailed, true);
-    // BOTH sanitized diagnostics are preserved: the operation failure AND the
-    // ROLLBACK failure (previously only the rollbackFailed flag survived).
+    // BOTH phase-specific SAFE diagnostics are preserved: the operation
+    // failure AND the ROLLBACK failure (previously only the rollbackFailed
+    // flag survived). Raw driver messages are NEVER persisted — the rollback
+    // diagnostic is the controlled phase description.
     assert.equal(typeof result.scenarioError, 'string');
     assert.equal(typeof result.rollbackError, 'string');
-    assert.ok(result.rollbackError.includes('simulated rollback failure'),
-      `rollback diagnostic must be preserved (falsy operation failure ${String(falsy)})`);
+    assert.ok(!result.rollbackError.includes('simulated rollback failure'),
+      `raw driver message must not be persisted (falsy operation failure ${String(falsy)})`);
+    assert.match(result.rollbackError, /rollback phase failure/);
+    assert.match(result.scenarioError, /operation phase failure/);
     assert.equal(result.restoration, null);
   }
 });
@@ -2243,5 +2259,169 @@ test('R1-follow-up: fixture-phase failure discards the client on failed ROLLBACK
       'successful fixture ROLLBACK keeps the client healthy (normal release)');
     assert.equal(harness.mock.state.history.length, 1);
     assertNoSecret(cap.lines.join('\n'));
+  }
+});
+// ===========================================================================
+// WP4B-1B-R1 follow-up (Codex review of f467fd1) — probe regressions for the
+// three full-run misreports: explicit operation-rejection attribution and
+// safe phase-specific diagnostics. Mock-only; scratch uses exclusively owned
+// system temp directories outside the repository.
+// ===========================================================================
+
+test('probe 1a: a synthetic error thrown at scenario B BEGIN is never attributed as B operation identity', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const synthetic = Object.assign(new Error('RAW_SETUP_MARKER'), {
+    code: '23502',
+    table: 'task_occurrences',
+    column: 'household_id',
+  });
+  // Scenario B's BEGIN is matched by CONTENT, not an absolute count: it is
+  // the first BEGIN after scenario A's OCC_A insertion (the migration phase
+  // issues transaction control of its own, so absolute counts are fragile).
+  let sawOccAInsert = false;
+  let fired = false;
+  const harness = integrityHarness({
+    queryFault: (sql, params) => {
+      if (!sawOccAInsert && sql.startsWith('insert into task_occurrences')
+        && params[0] === SCEN.OCC_A) {
+        sawOccAInsert = true;
+      }
+      if (sawOccAInsert && !fired && sql === 'begin') {
+        fired = true;
+        throw synthetic;
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b1b-probe-1a-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    // Stop behavior: A passed, B failed at its BEGIN, C–L never ran.
+    assert.equal(doc.sections.scenarioA.ok, true);
+    assert.equal(doc.sections.scenarioB.ok, false);
+    assert.equal(doc.sections.scenarioC, undefined);
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id), ['A', 'B']);
+    // The synthetic setup error is NEVER attributed as B's operation
+    // identity — the intended operation never ran, so none was observed.
+    assert.equal(doc.sections.scenarioB.observedViolation, null);
+    assert.equal(doc.sections.scenarioB.rollbackFailed, false);
+    // Controlled phase diagnostic only — the raw driver message is excluded
+    // from the ENTIRE record and the captured output.
+    assert.equal(typeof doc.sections.scenarioB.scenarioError, 'string');
+    assert.ok(!JSON.stringify(doc).includes('RAW_SETUP_MARKER'),
+      'saved evidence must not contain the raw driver message');
+    assert.ok(!cap.lines.join('\n').includes('RAW_SETUP_MARKER'),
+      'console output must not contain the raw driver message');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('probe 1b: a synthetic error thrown at L first valid INSERT is never attributed as the L expected violation', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const synthetic = Object.assign(new Error('RAW_SETUP_MARKER_L'), {
+    code: '23502',
+    table: 'task_occurrences',
+    column: 'household_id',
+  });
+  let fired = 0;
+  const harness = integrityHarness({
+    queryFault: (sql, params) => {
+      if (fired === 0 && sql.startsWith('insert into task_occurrences')
+        && params[0] === SCEN.OCC_L) {
+        fired += 1;
+        throw synthetic;
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b1b-probe-1b-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    // Stop behavior: A–K passed, L failed at its first (valid) INSERT; the
+    // intended second (rejection) INSERT never ran.
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id),
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L']);
+    assert.equal(doc.sections.scenarioL.ok, false);
+    // The synthetic setup error is NEVER attributed as L's expected violation.
+    assert.equal(doc.sections.scenarioL.observedViolation, null);
+    assert.ok(!JSON.stringify(doc).includes('RAW_SETUP_MARKER_L'),
+      'saved evidence must not contain the raw driver message');
+    assert.ok(!cap.lines.join('\n').includes('RAW_SETUP_MARKER_L'),
+      'console output must not contain the raw driver message');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('probe 2: falsy operation rejection + failed ROLLBACK — safe phase diagnostics, no raw rollback message, client discarded', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const rollbackMarker = new Error('RAW_ROLLBACK_MARKER');
+  let bRejected = false;
+  const harness = integrityHarness({
+    queryFault: (sql, params) => {
+      if (!bRejected && sql.startsWith('insert into task_occurrences')
+        && params[0] === SCEN.OCC_B) {
+        bRejected = true;
+        throw false; // falsy rejection at B's intended operation
+      }
+      if (bRejected && sql === 'rollback') {
+        throw rollbackMarker; // failed ROLLBACK carrying a raw marker message
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b1b-probe-2-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    // Stop behavior: A passed, B failed (the falsy rejection was detected via
+    // explicit throw detection), C–L never ran.
+    assert.equal(doc.sections.scenarioA.ok, true);
+    assert.equal(doc.sections.scenarioB.ok, false);
+    assert.equal(doc.sections.scenarioC, undefined);
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id), ['A', 'B']);
+    const b = doc.sections.scenarioB;
+    assert.equal(b.rollbackFailed, true);
+    // BOTH phase-specific SAFE diagnostics are preserved...
+    assert.equal(typeof b.scenarioError, 'string');
+    assert.equal(typeof b.rollbackError, 'string');
+    // ...the operation diagnostic reports the rejection phase — never
+    // "unexpected success" (the falsy value WAS a rejection)...
+    assert.ok(b.scenarioError.includes('unexpected rejection identity'));
+    assert.ok(!JSON.stringify(doc).includes('unexpected success'),
+      'record must not claim an unexpected success for B');
+    assert.ok(!cap.lines.join('\n').includes('unexpected success'),
+      'console output must not claim an unexpected success for B');
+    // ...raw driver messages are NEVER persisted or printed.
+    assert.ok(!JSON.stringify(doc).includes('RAW_ROLLBACK_MARKER'),
+      'saved evidence must not contain the raw rollback message');
+    assert.ok(!cap.lines.join('\n').includes('RAW_ROLLBACK_MARKER'),
+      'console output must not contain the raw rollback message');
+    // The falsy rejection carries no identity fields — none is fabricated.
+    assert.equal(b.observedViolation, null);
+    // Compromised client explicitly discarded via release(error).
+    assert.equal(harness.mock.state.releaseCalls.length, 1);
+    assert.ok(harness.mock.state.releaseCalls[0] instanceof Error,
+      'failed ROLLBACK discards the client via release(error)');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
