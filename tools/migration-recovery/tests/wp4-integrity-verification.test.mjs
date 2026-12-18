@@ -14,7 +14,7 @@
  *
  * Run:  node --test tools/migration-recovery/tests/wp4-integrity-verification.test.mjs
  */
-import { test, beforeEach, afterEach } from 'node:test';
+import { test, beforeEach, afterEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -306,7 +306,17 @@ function integrityMock(options = {}) {
     wrongNullErrorCode = null, // fault: NOT NULL rejection reports this SQLSTATE
     rollbackThrows = false, // fault: ROLLBACK fails (rollbackFailed path)
     noIntegrityEnforcement = false, // fault: 0003 constraints never fire (unexpected success)
+    // Follow-up fault: the composite FK occurrences_task_household_fk reports
+    // this (wrong) constraint name — proves observed identity preservation on
+    // mismatches and actual-observation flow from the operation.
+    wrongFkConstraintName = null,
+    // Follow-up fault: the FIRST task_occurrences INSERT is rejected (used to
+    // exercise the fixture-phase failure/discard paths).
+    failFirstOccurrenceInsert = false,
   } = options;
+
+  // Follow-up fault hook: the composite FK's reported constraint name.
+  const compositeFkName = wrongFkConstraintName ?? 'occurrences_task_household_fk';
 
   const state = {
     tables: new Set(seedTables),
@@ -318,6 +328,8 @@ function integrityMock(options = {}) {
     integrityApplied: false,
     queries: [],
     txStack: [],
+    releaseCalls: [],
+    occurrenceInsertFaultFired: false,
   };
 
   const tasksById = () =>
@@ -359,9 +371,9 @@ function integrityMock(options = {}) {
     const t = tasksById().get(String(row.task_id));
     if (String(t.household_id ?? '') !== String(row.household_id ?? '')) {
       throw new MockPgError('23503', {
-        constraint: 'occurrences_task_household_fk',
+        constraint: compositeFkName,
         table: 'task_occurrences',
-        message: 'insert or update on table "task_occurrences" violates foreign key constraint "occurrences_task_household_fk"',
+        message: 'insert or update on table "task_occurrences" violates foreign key constraint',
       });
     }
     if (!householdsById().has(String(row.household_id))) {
@@ -409,7 +421,7 @@ function integrityMock(options = {}) {
     }
     if (String(t.household_id ?? '') !== String(prospective.household_id ?? '')) {
       throw new MockPgError('23503', {
-        constraint: 'occurrences_task_household_fk',
+        constraint: compositeFkName,
         table: 'task_occurrences',
       });
     }
@@ -435,7 +447,7 @@ function integrityMock(options = {}) {
     if (dependents.some((o) => String(o.household_id ?? '') !== newHH)) {
       // Immediate NO ACTION composite FK on task_occurrences.household_id.
       throw new MockPgError('23503', {
-        constraint: 'occurrences_task_household_fk',
+        constraint: compositeFkName,
         table: 'task_occurrences',
       });
     }
@@ -615,6 +627,17 @@ function integrityMock(options = {}) {
       const insert = lower.match(/^insert into ([a-z_]+) \(([^)]+)\) values/i);
       if (insert) {
         const table = insert[1];
+        // Follow-up fault: one-shot fixture-phase occurrence INSERT rejection.
+        if (table === 'task_occurrences' && options.failFirstOccurrenceInsert
+          && !state.occurrenceInsertFaultFired) {
+          state.occurrenceInsertFaultFired = true;
+          throw new MockPgError('23503', {
+            constraint: 'occurrences_household_fk',
+            table: 'task_occurrences',
+            column: 'household_id',
+            message: 'injected fixture-phase occurrence insertion rejection',
+          });
+        }
         const cols = insert[2].split(',').map((c) => c.trim().replace(/"/g, ''));
         const row = {};
         cols.forEach((c, i) => {
@@ -692,8 +715,11 @@ function integrityMock(options = {}) {
 
       throw new Error(`IntegrityMock: unmocked query: ${text}`);
     },
-    release() {
+    release(err) {
       state.released = true;
+      // Follow-up: record HOW the client was released — undefined (normal
+      // release()) vs an error/true value (pg discard behavior).
+      state.releaseCalls.push(err === undefined ? null : err);
     },
   };
 
@@ -1880,4 +1906,342 @@ test('preservation: existing evidence roots are not moved or removed by these co
     'tools/migration-recovery/evidence-wp3/ must still exist');
   // The old (incorrect) nested WP4 evidence location must not exist.
   assert.equal(fs.existsSync(path.join(HERE, '..', 'wp4', 'evidence-wp4')), false);
+});
+// ===========================================================================
+// WP4B-1B-R1 follow-up — explicit scenario outcome contract, preserved
+// observed identity (including mismatches), compromised-client discard and
+// terminal-SQL enforcement. Mock-only; scratch uses exclusively owned system
+// temp directories outside the repository.
+// ===========================================================================
+
+// Follow-up tests use exclusively owned system temp directories (created
+// here; removed here only) — the same convention as the R1 tests above.
+const followUpTempDirs = [];
+function makeTempEvidence(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  followUpTempDirs.push(dir);
+  return dir;
+}
+function readEvidence(evidenceDir) {
+  const runs = fs.readdirSync(evidenceDir);
+  assert.equal(runs.length, 1, `expected one evidence run dir, got: ${runs.join(', ')}`);
+  return JSON.parse(fs.readFileSync(path.join(evidenceDir, runs[0], 'evidence.json'), 'utf8'));
+}
+after(() => {
+  for (const dir of followUpTempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('R1-follow-up: executeScenario rejects missing, undefined, no-op, false and wrong-scenario outcomes', async () => {
+  const mock = integrityMock();
+  // A valid explicit success outcome passes.
+  const good = await executeScenario(mock.client, {
+    id: 'FUP-S', label: 'success contract probe', expectedViolation: null,
+    fn: async () => ({ id: 'FUP-S', outcome: 'success' }),
+  });
+  assert.equal(good.ok, true);
+  assert.equal(good.rollbackError, null);
+  // Missing / undefined / no-op / false / 0 / '' outcomes must ALL fail —
+  // the detached no-op copy of scenario B can never masquerade as success.
+  for (const outcome of [undefined, null, false, 0, '']) {
+    const result = await executeScenario(mock.client, {
+      id: 'FUP-NOOP', label: 'no-op outcome probe', expectedViolation: null,
+      fn: async () => outcome,
+    });
+    assert.equal(result.ok, false, `outcome ${String(outcome)} must fail`);
+    assert.equal(result.rollbackFailed, false);
+    assert.ok(typeof result.scenarioError === 'string');
+  }
+  // Wrong-scenario identity must fail.
+  const wrongIdentity = await executeScenario(mock.client, {
+    id: 'FUP-WRONG', label: 'wrong identity probe', expectedViolation: null,
+    fn: async () => ({ id: 'SOMEWHERE-ELSE', outcome: 'success' }),
+  });
+  assert.equal(wrongIdentity.ok, false);
+  // Expected-rejection scenarios require outcome 'rejected' with a matching
+  // observed identity; a 'success' outcome or incomplete observed fails.
+  const rejectionExpectation = Object.freeze({
+    sqlstate: '23503',
+    constraintNames: Object.freeze(['occurrences_task_household_fk']),
+  });
+  const wrongOutcome = await executeScenario(mock.client, {
+    id: 'FUP-R', label: 'wrong outcome probe', expectedViolation: rejectionExpectation,
+    fn: async () => ({ id: 'FUP-R', outcome: 'success' }),
+  });
+  assert.equal(wrongOutcome.ok, false);
+  const incompleteObserved = await executeScenario(mock.client, {
+    id: 'FUP-INC', label: 'incomplete observed probe', expectedViolation: rejectionExpectation,
+    fn: async () => ({
+      id: 'FUP-INC',
+      outcome: 'rejected',
+      observed: { sqlstate: '23503', constraint: 'wrong_constraint_name' },
+    }),
+  });
+  assert.equal(incompleteObserved.ok, false);
+  // A correct rejection outcome passes and retains the observed identity.
+  const correctRejection = await executeScenario(mock.client, {
+    id: 'FUP-OK', label: 'correct rejection probe', expectedViolation: rejectionExpectation,
+    fn: async () => ({
+      id: 'FUP-OK',
+      outcome: 'rejected',
+      observed: { sqlstate: '23503', constraint: 'occurrences_task_household_fk', table: null, column: null },
+    }),
+  });
+  assert.equal(correctRejection.ok, true);
+  assert.equal(correctRejection.observedViolation.sqlstate, '23503');
+  assert.equal(correctRejection.observedViolation.constraint, 'occurrences_task_household_fk');
+});
+
+test('R1-follow-up: dual operation+ROLLBACK failures preserve both diagnostics, including falsy operation failures', async () => {
+  for (const falsy of [null, undefined, false, 0, '']) {
+    const mock = integrityMock({ rollbackThrows: true });
+    const result = await executeScenario(mock.client, {
+      id: 'DUAL', label: 'dual failure probe', expectedViolation: null,
+      fn: async () => { throw falsy; },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.rollbackFailed, true);
+    // BOTH sanitized diagnostics are preserved: the operation failure AND the
+    // ROLLBACK failure (previously only the rollbackFailed flag survived).
+    assert.equal(typeof result.scenarioError, 'string');
+    assert.equal(typeof result.rollbackError, 'string');
+    assert.ok(result.rollbackError.includes('simulated rollback failure'),
+      `rollback diagnostic must be preserved (falsy operation failure ${String(falsy)})`);
+    assert.equal(result.restoration, null);
+  }
+});
+
+test('R1-follow-up: a failed scenario leaves no mutation SQL after the necessary rollback/restoration', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness({ wrongNullErrorCode: '23503' });
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+  const queries = harness.mock.state.queries;
+  const lastRollback = queries.lastIndexOf('rollback');
+  assert.ok(lastRollback >= 0, 'the failed scenario must issue its ROLLBACK');
+  // After the necessary rollback (+ restoration capture SELECTs) NO further
+  // mutation SQL is issued on the client.
+  const after = queries.slice(lastRollback + 1);
+  assert.ok(!after.some((query) => /^(insert|update|delete)/.test(query)),
+    `no mutation SQL after the failed scenario's rollback: ${after.join(' | ')}`);
+  assert.ok(failedChecks().some((r) => r.label.startsWith('scenario B:')));
+  assertNoSecret(cap.lines.join('\n'));
+});
+
+// ---------------------------------------------------------------------------
+// Follow-up item 2 — retained observed violation identity for successful
+// expected rejections (individual sections AND scenarioSummary).
+// ---------------------------------------------------------------------------
+
+test('R1-follow-up: a clean mocked PASS record retains observed violation identity for every expected-rejection scenario', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const evidenceDir = makeTempEvidence('wp4-followup-observed');
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 0);
+  assert.equal(failedChecks().length, 0);
+  const doc = readEvidence(evidenceDir);
+  assert.equal(doc.status, 'PASS');
+
+  // Expected observed SQLSTATE + constraint/table/column per scenario.
+  const expectedObserved = {
+    scenarioB: { sqlstate: '23502', table: 'task_occurrences', column: 'household_id', constraint: null },
+    scenarioC: { sqlstate: '23503', table: 'task_occurrences', column: null, constraint: 'occurrences_task_household_fk' },
+    scenarioD: { sqlstate: '23503', table: 'task_occurrences', column: null, constraint: 'occurrences_task_household_fk' },
+    scenarioE: { sqlstate: '23503', table: 'task_occurrences', column: null, constraint: 'occurrences_task_household_fk' },
+    scenarioF: { sqlstate: '23503', table: 'task_occurrences', column: null, constraint: 'occurrences_task_household_fk' },
+    scenarioG: { sqlstate: '23503', table: 'task_occurrences', column: 'task_id', constraint: 'task_occurrences_task_id_recurring_tasks_id_fk' },
+    scenarioH: { sqlstate: '23503', table: 'task_occurrences', column: null, constraint: 'occurrences_task_household_fk' },
+    scenarioL: { sqlstate: '23502', table: 'task_occurrences', column: 'household_id', constraint: null },
+  };
+  for (const [section, expected] of Object.entries(expectedObserved)) {
+    assert.equal(doc.sections[section]?.ok, true, `${section} must be successful`);
+    const observed = doc.sections[section]?.observedViolation;
+    assert.ok(observed && typeof observed === 'object', `${section}: observed identity retained`);
+    assert.equal(observed.sqlstate, expected.sqlstate, `${section} sqlstate`);
+    assert.equal(observed.table, expected.table, `${section} table`);
+    assert.equal(observed.constraint, expected.constraint, `${section} constraint`);
+    assert.equal(observed.column, expected.column, `${section} column`);
+  }
+  // Success-only scenarios retain null observed identity.
+  for (const section of ['scenarioA', 'scenarioI', 'scenarioJ', 'scenarioK']) {
+    assert.equal(doc.sections[section]?.ok, true);
+    assert.equal(doc.sections[section]?.observedViolation, null,
+      `${section} (expected success) has no observed violation`);
+  }
+  // scenarioSummary: exactly A–L once each, in order, all successful, with
+  // observed identity retained alongside the expectation.
+  const summary = doc.sections.scenarioSummary;
+  assert.ok(Array.isArray(summary));
+  assert.equal(summary.length, SCENARIOS.length);
+  assert.deepEqual(summary.map((r) => r.id), SCENARIOS.map((s) => s.id));
+  for (const row of summary) {
+    assert.equal(row.ok, true);
+    assert.equal(row.rollbackFailed, false);
+    assert.equal(row.rollbackError, null);
+    assert.equal(row.restorationOk, true);
+  }
+  const summaryB = summary.find((r) => r.id === 'B');
+  assert.equal(summaryB.observedViolation.sqlstate, '23502');
+  assert.equal(summaryB.observedViolation.column, 'household_id');
+  const summaryC = summary.find((r) => r.id === 'C');
+  assert.equal(summaryC.observedViolation.constraint, 'occurrences_task_household_fk');
+  assert.ok(Array.isArray(summaryC.expectedViolation?.constraintNames));
+});
+
+test('R1-follow-up: an alternative permitted constraint on scenario C proves actual observation (not expectation fabrication)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  await insertIntegrityFixtures(harness.mock.client);
+  // Same semantic rejection (23503 cross-household), DIFFERENT permitted
+  // constraint name: the runner must accept it AND retain the actually
+  // observed identity, proving the identity came from the operation.
+  const altClient = {
+    ...harness.mock.client,
+    async query(sql, params) {
+      const text = String(sql).trim().toLowerCase();
+      if (text.startsWith('insert into task_occurrences')) {
+        throw new MockPgError('23503', {
+          constraint: 'occurrences_household_fk',
+          table: 'task_occurrences',
+          column: 'household_id',
+        });
+      }
+      return harness.mock.client.query(sql, params);
+    },
+  };
+  const scenarioC = SCENARIOS.find((s) => s.id === 'C');
+  const result = await executeScenario(altClient, scenarioC);
+  assert.equal(result.ok, true, `alternative constraint accepted: ${result.scenarioError ?? ''}`);
+  assert.equal(result.observedViolation.sqlstate, '23503');
+  assert.equal(result.observedViolation.constraint, 'occurrences_household_fk');
+  assert.deepEqual(result.expectedViolation.constraintNames,
+    ['occurrences_household_fk', 'occurrences_task_household_fk']);
+});
+
+test('R1-follow-up: observed identity is preserved on the record when an expected rejection mismatches (mismatch is not disguised)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness({ wrongFkConstraintName: 'injected_wrong_composite_fk' });
+  useMocks(harness);
+  const evidenceDir = makeTempEvidence('wp4-followup-mismatch');
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+  const doc = readEvidence(evidenceDir);
+  assert.equal(doc.status, 'FAIL');
+  // Scenario C failed closed: the stage stopped at C (A and B passed).
+  assert.equal(doc.sections.scenarioA?.ok, true);
+  assert.equal(doc.sections.scenarioB?.ok, true);
+  assert.equal(doc.sections.scenarioC?.ok, false);
+  assert.equal(doc.sections.scenarioD, undefined, 'stage stops at C');
+  const observed = doc.sections.scenarioC?.observedViolation;
+  assert.ok(observed, 'mismatched observed identity retained');
+  assert.equal(observed.sqlstate, '23503');
+  assert.equal(observed.constraint, 'injected_wrong_composite_fk');
+  const expected = doc.sections.scenarioC?.expectedViolation;
+  assert.deepEqual(expected?.constraintNames,
+    ['occurrences_household_fk', 'occurrences_task_household_fk']);
+  assert.ok(String(doc.sections.scenarioC?.scenarioError ?? '').includes('unexpected rejection identity'),
+    'failure diagnostic explains the identity mismatch');
+  // The scenarioSummary retains both observed and expected for C.
+  const summary = doc.sections.scenarioSummary;
+  assert.deepEqual(summary.map((r) => r.id), ['A', 'B', 'C']);
+  const summaryC = summary.find((r) => r.id === 'C');
+  assert.equal(summaryC.ok, false);
+  assert.equal(summaryC.observedViolation?.constraint, 'injected_wrong_composite_fk');
+  assertNoSecret(cap.lines.join('\n'));
+});
+
+// ---------------------------------------------------------------------------
+// Follow-up item 4 — a client whose ROLLBACK failed is explicitly discarded
+// (release(error)), never returned to the pool; a healthy client releases
+// normally. Failed fixture ROLLBACK discards too; successful ROLLBACK does not.
+// ---------------------------------------------------------------------------
+
+test('R1-follow-up: a compromised client is discarded via release(error); a healthy client releases normally', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+
+  // (a) Failed scenario ROLLBACK → the client is marked compromised and
+  // discarded; the only release call carries the error (pg discard semantics).
+  {
+    const harness = integrityHarness({ rollbackThrows: true });
+    useMocks(harness);
+    configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    assert.equal(harness.mock.state.releaseCalls.length, 1);
+    assert.ok(harness.mock.state.releaseCalls[0] instanceof Error,
+      'compromised client is released WITH an error (discard), not released()');
+    const queries = harness.mock.state.queries;
+    assert.equal(queries[queries.length - 1], 'rollback',
+      'no further SQL is issued on the compromised client');
+    assert.ok(failedChecks().some((r) => r.label.startsWith('scenario A:')));
+    assertNoSecret(cap.lines.join('\n'));
+  }
+
+  // (b) Healthy run → exactly one NORMAL release (undefined → recorded null).
+  {
+    const harness = integrityHarness();
+    useMocks(harness);
+    configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 0);
+    assert.equal(harness.mock.state.releaseCalls.length, 1);
+    assert.equal(harness.mock.state.releaseCalls[0], null,
+      'healthy client is released normally');
+  }
+});
+
+test('R1-follow-up: fixture-phase failure discards the client on failed ROLLBACK, releases normally on successful ROLLBACK', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+
+  // (a) Failed fixture ROLLBACK → compromised client discarded (release(error)),
+  // no scenario SQL after the terminal rollback, only the baseline migration ran.
+  {
+    const harness = integrityHarness({
+      failFirstOccurrenceInsert: true,
+      rollbackThrows: true,
+    });
+    useMocks(harness);
+    configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    assert.equal(harness.mock.state.releaseCalls.length, 1);
+    assert.ok(harness.mock.state.releaseCalls[0] instanceof Error,
+      'fixture-phase failed ROLLBACK discards the client');
+    const queries = harness.mock.state.queries;
+    assert.equal(queries[queries.length - 1], 'rollback',
+      'no scenario SQL after the failed fixture rollback');
+    assert.equal(harness.mock.state.history.length, 1,
+      'only the baseline migration is recorded');
+    assertNoSecret(cap.lines.join('\n'));
+  }
+
+  // (b) Successful fixture ROLLBACK → the client stays healthy: normal release.
+  {
+    const harness = integrityHarness({ failFirstOccurrenceInsert: true });
+    useMocks(harness);
+    configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    assert.equal(harness.mock.state.releaseCalls.length, 1);
+    assert.equal(harness.mock.state.releaseCalls[0], null,
+      'successful fixture ROLLBACK keeps the client healthy (normal release)');
+    assert.equal(harness.mock.state.history.length, 1);
+    assertNoSecret(cap.lines.join('\n'));
+  }
 });

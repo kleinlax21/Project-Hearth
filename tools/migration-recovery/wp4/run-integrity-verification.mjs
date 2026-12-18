@@ -318,6 +318,21 @@ function requireIntegrityTargetUrl() {
   return validated;
 }
 
+// Follow-up (WP4B-1B-R1): compromised-client marker. A failed ROLLBACK
+// (scenario or fixture phase) leaves the checked-out client's transaction
+// state uncertain; the marker records the failure that compromised it so
+// withIntegrityClient explicitly DISCARDS the client with the supported pg
+// release(error) behavior instead of returning it to the pool. No further SQL
+// is issued on a compromised client — the stage contract stops at the first
+// failed scenario / fixture failure.
+const CLIENT_COMPROMISED = Symbol('hearth.wp4b.client-compromised');
+
+function markClientCompromised(client, reason) {
+  if (client !== null && typeof client === 'object') {
+    client[CLIENT_COMPROMISED] = reason instanceof Error ? reason : new Error(describeThrown(reason));
+  }
+}
+
 /**
  * Explicit physical-connection checkout (same contract as the WP2A/WP2B
  * runners): a dedicated PoolClient is used for identity verification,
@@ -329,6 +344,11 @@ function requireIntegrityTargetUrl() {
  * failures throw AggregateError([primary, ...cleanup])); combined failures can
  * never yield success. Shutdown cannot wait indefinitely on a client whose
  * release failed: pool.end() is raced against a bounded shutdown window.
+ *
+ * Follow-up (WP4B-1B-R1): a COMPROMISED client — one whose scenario or
+ * fixture ROLLBACK failed — is explicitly DISCARDED with the supported pg
+ * release(error) behavior, never normal release(). No further SQL is issued
+ * on it.
  */
 export async function withIntegrityClient(fn) {
   requireIntegrityTargetUrl(); // fail closed on invalid/missing config
@@ -347,8 +367,15 @@ export async function withIntegrityClient(fn) {
   // Cleanup always runs; every cleanup failure is collected, never swallowed.
   const cleanupErrors = [];
   if (client) {
+    const compromised = client[CLIENT_COMPROMISED];
     try {
-      client.release();
+      if (compromised instanceof Error) {
+        // Follow-up: a compromised client is explicitly DISCARDED with the
+        // supported pg release(error) behavior — never normal release().
+        client.release(compromised);
+      } else {
+        client.release();
+      }
     } catch (err) {
       cleanupErrors.push(err);
     }
@@ -471,6 +498,9 @@ export async function insertIntegrityFixtures(client) {
       hasRollbackError = true;
     }
     if (hasRollbackError) {
+      // Follow-up: a failed fixture ROLLBACK compromises the checked-out
+      // client — mark it for explicit discard (no further SQL on it).
+      markClientCompromised(client, rollbackError);
       throw new AggregateError([err, rollbackError], describeErrorTreeList([err, rollbackError]));
     }
     throw err;
@@ -619,9 +649,17 @@ export async function integrityScenarioStage(client, evidence = null) {
         observedViolation: result.observedViolation,
         expectedViolation: result.expectedViolation,
         rollbackFailed: result.rollbackFailed,
+        rollbackError: result.rollbackError,
         restoration: result.restoration,
         restorationError: result.restorationError,
       });
+    }
+    if (result.rollbackFailed) {
+      // Follow-up: a failed ROLLBACK compromises the checked-out client —
+      // mark it for explicit discard; no further SQL is issued on it.
+      markClientCompromised(client, new Error(
+        `scenario ${result.id}: ROLLBACK failed — client compromised and discarded`,
+      ));
     }
     if (!result.ok || result.rollbackFailed) {
       // Fail closed: stop further scenario mutations immediately.
@@ -825,17 +863,29 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
     observedViolation: r.observedViolation,
     expectedViolation: r.expectedViolation,
     rollbackFailed: r.rollbackFailed,
+    rollbackError: r.rollbackError,
     restorationOk: r.restoration ? r.restoration.ok : null,
   })));
   // R1-02: failed, incomplete or compromised scenario results are rejected
   // BEFORE any further client use, repeatability or PASS. A compromised
   // client is discarded here — no further SQL is issued on it.
+  // Follow-up: the scenario outcome contract is enforced at this boundary —
+  // exactly the approved scenarios A–L, once each, IN ORDER, every result
+  // explicitly successful. An incomplete or out-of-order execution can never
+  // reach repeatability or PASS.
   const failedScenario = scenarioResults.find((r) => !r.ok || r.rollbackFailed);
-  if (scenarioResults.length !== SCENARIOS.length || failedScenario) {
+  const executedIds = scenarioResults.map((r) => r.id);
+  const approvedIds = SCENARIOS.map((s) => s.id);
+  const contractComplete = scenarioResults.length === approvedIds.length
+    && executedIds.every((id, index) => id === approvedIds[index]);
+  if (!contractComplete) {
     throw new MandatoryPreconditionError(
-      failedScenario
-        ? `scenario stage stopped at scenario ${failedScenario.id}: no further client use, repeatability or PASS`
-        : `scenario stage incomplete: ${scenarioResults.length}/${SCENARIOS.length} scenarios executed`,
+      `scenario stage incomplete or out of order: executed [${executedIds.join(', ')}], approved [${approvedIds.join(', ')}]`,
+    );
+  }
+  if (failedScenario) {
+    throw new MandatoryPreconditionError(
+      `scenario stage stopped at scenario ${failedScenario.id}: no further client use, repeatability or PASS`,
     );
   }
 

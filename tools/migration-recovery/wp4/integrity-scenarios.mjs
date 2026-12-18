@@ -141,8 +141,7 @@ export function classifyPgError(value) {
  * operation (scenarios C and G), constraintNames lists ALL applicable
  * constraints; the order in which PostgreSQL fires them is NOT assumed.
  */
-export function matchExpectedViolation(value, expectation) {
-  const observed = classifyPgError(value);
+export function matchObservedIdentity(observed, expectation) {
   const problems = [];
   if (observed.sqlstate !== expectation.sqlstate) {
     problems.push(`SQLSTATE ${observed.sqlstate === null ? '(missing)' : observed.sqlstate} != ${expectation.sqlstate}`);
@@ -165,7 +164,112 @@ export function matchExpectedViolation(value, expectation) {
       problems.push(`column identity ${observed.column === null ? '(missing)' : observed.column} != ${expectation.column}`);
     }
   }
-  return { ok: problems.length === 0, detail: problems.join('; '), observed };
+  return { ok: problems.length === 0, detail: problems.join('; ') };
+}
+
+export function matchExpectedViolation(value, expectation) {
+  const observed = classifyPgError(value);
+  const { ok, detail } = matchObservedIdentity(observed, expectation);
+  return { ok, detail, observed };
+}
+
+// ---------------------------------------------------------------------------
+// Explicit scenario outcome contract (WP4B-1B-R1 follow-up).
+//
+// Every scenario A–L MUST return an EXPLICIT, validated success result:
+//   * success scenarios (A, I, J, K): { id, outcome: 'success' };
+//   * expected-rejection scenarios (B–H, L):
+//     { id, outcome: 'rejected', observed: { sqlstate, table, constraint,
+//       column } } where `observed` is classified from the value the actual
+//     operation threw — never reconstructed from the expectation.
+// A missing, malformed, wrong-scenario, false or incomplete outcome is a
+// scenario FAILURE. Only safe structured identity fields are ever persisted;
+// raw database messages are not.
+// ---------------------------------------------------------------------------
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/** Explicit successful completion outcome (scenarios A, I, J, K). */
+function successOutcome(id) {
+  return Object.freeze({ id, outcome: 'success' });
+}
+
+/**
+ * Explicit expected-rejection outcome (scenarios B–H, L). The observed
+ * identity fields are classified from the ACTUALLY thrown value; the raw
+ * message is deliberately dropped (never persisted).
+ */
+function rejectionOutcome(id, thrown) {
+  const classified = classifyPgError(thrown);
+  return Object.freeze({
+    id,
+    outcome: 'rejected',
+    observed: Object.freeze({
+      sqlstate: classified.sqlstate,
+      table: classified.table,
+      constraint: classified.constraint,
+      column: classified.column,
+    }),
+  });
+}
+
+/**
+ * Extract the structured observed identity fields from an outcome object.
+ * Returns null unless the outcome carries a well-formed observed identity
+ * (string sqlstate) — malformed outcomes never fabricate an identity.
+ */
+function outcomeIdentityFields(outcome) {
+  if (!isPlainObject(outcome) || !isPlainObject(outcome.observed)) return null;
+  const observed = outcome.observed;
+  if (typeof observed.sqlstate !== 'string') return null;
+  return {
+    sqlstate: observed.sqlstate,
+    table: typeof observed.table === 'string' ? observed.table : null,
+    constraint: typeof observed.constraint === 'string' ? observed.constraint : null,
+    column: typeof observed.column === 'string' ? observed.column : null,
+  };
+}
+
+/** True when the scenario definition carries an approved expected violation. */
+function expectsExpectedRejection(scenario) {
+  return scenario.expectedViolation !== null && scenario.expectedViolation !== undefined;
+}
+
+/**
+ * Validate the explicit outcome contract of ONE scenario execution:
+ *   * the outcome must be a non-null, non-array object;
+ *   * its identity must be the executing scenario's own id;
+ *   * expected-rejection scenarios require outcome 'rejected' with an
+ *     observed identity that STRUCTURALLY matches the approved expectation;
+ *   * success scenarios require outcome 'success'.
+ * Returns { ok, problems }.
+ */
+function validateScenarioOutcome(scenario, outcome) {
+  const problems = [];
+  if (!isPlainObject(outcome)) {
+    return { ok: false, problems: ['scenario outcome missing or malformed (not an object)'] };
+  }
+  if (outcome.id !== scenario.id) {
+    problems.push(`scenario outcome identity mismatch: ${JSON.stringify(outcome.id ?? null)} != ${JSON.stringify(scenario.id)}`);
+  }
+  if (expectsExpectedRejection(scenario)) {
+    if (outcome.outcome !== 'rejected') {
+      problems.push(`expected-rejection scenario outcome is ${outcome.outcome === undefined ? '(missing)' : JSON.stringify(outcome.outcome)}, not 'rejected'`);
+    } else {
+      const observed = outcomeIdentityFields(outcome);
+      if (observed === null) {
+        problems.push('expected-rejection scenario observed identity missing or malformed');
+      } else {
+        const m = matchObservedIdentity(observed, scenario.expectedViolation);
+        if (!m.ok) problems.push(`observed violation does not match the approved expectation: ${m.detail}`);
+      }
+    }
+  } else if (outcome.outcome !== 'success') {
+    problems.push(`success scenario outcome is ${outcome.outcome === undefined ? '(missing)' : JSON.stringify(outcome.outcome)}, not 'success'`);
+  }
+  return { ok: problems.length === 0, problems };
 }
 
 /**
@@ -275,6 +379,7 @@ export async function scenarioA(client) {
     || String(rows[0].household_id ?? '') !== HOUSEHOLD_A) {
     throw new ScenarioFailure('A', `valid same-household insertion not observable in-transaction: ${JSON.stringify(rows)}`);
   }
+  return successOutcome('A');
 }
 
 /** B: NULL household_id insertion is rejected with SQLSTATE 23502. */
@@ -294,6 +399,7 @@ export async function scenarioB(client) {
     column: 'household_id',
   });
   if (!m.ok) throw new ScenarioFailure('B', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('B', failure);
 }
 
 /** C: nonexistent household_id insertion is rejected with SQLSTATE 23503. */
@@ -313,7 +419,10 @@ export async function scenarioC(client) {
     sqlstate: '23503',
     constraintNames: ['occurrences_household_fk', 'occurrences_task_household_fk'],
   });
-  if (!m.ok) throw new ScenarioFailure('C', `unexpected rejection identity: ${m.detail}`);
+  // Follow-up: the cause chain preserves the OBSERVED identity when the
+  // actual rejection does not match the approved expectation.
+  if (!m.ok) throw new ScenarioFailure('C', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('C', failure);
 }
 
 /** D: cross-household occurrence insertion is rejected deterministically. */
@@ -330,7 +439,8 @@ export async function scenarioD(client) {
   }
   if (!failure) throw new ScenarioFailure('D', 'unexpected success: cross-household occurrence accepted');
   const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('D', `unexpected rejection identity: ${m.detail}`);
+  if (!m.ok) throw new ScenarioFailure('D', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('D', failure);
 }
 /** E: cross-household occurrence ownership update is rejected deterministically. */
 export async function scenarioE(client) {
@@ -348,7 +458,8 @@ export async function scenarioE(client) {
   }
   if (!failure) throw new ScenarioFailure('E', 'unexpected success: cross-household ownership update accepted');
   const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('E', `unexpected rejection identity: ${m.detail}`);
+  if (!m.ok) throw new ScenarioFailure('E', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('E', failure);
 }
 
 /** F: cross-household task reassignment is rejected deterministically. */
@@ -367,7 +478,8 @@ export async function scenarioF(client) {
   }
   if (!failure) throw new ScenarioFailure('F', 'unexpected success: cross-household task reassignment accepted');
   const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('F', `unexpected rejection identity: ${m.detail}`);
+  if (!m.ok) throw new ScenarioFailure('F', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('F', failure);
 }
 
 /** G: nonexistent recurring task reference is rejected with SQLSTATE 23503. */
@@ -387,7 +499,8 @@ export async function scenarioG(client) {
     sqlstate: '23503',
     constraintNames: ['task_occurrences_task_id_recurring_tasks_id_fk', 'occurrences_task_household_fk'],
   });
-  if (!m.ok) throw new ScenarioFailure('G', `unexpected rejection identity: ${m.detail}`);
+  if (!m.ok) throw new ScenarioFailure('G', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('G', failure);
 }
 
 /**
@@ -415,7 +528,8 @@ export async function scenarioH(client) {
   }
   if (!failure) throw new ScenarioFailure('H', 'unexpected success: parent task ownership reassignment accepted');
   const m = matchExpectedViolation(failure, { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] });
-  if (!m.ok) throw new ScenarioFailure('H', `unexpected rejection identity: ${m.detail}`);
+  if (!m.ok) throw new ScenarioFailure('H', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('H', failure);
 }
 /**
  * I: existing task deletion cascades to its occurrences (approved baseline
@@ -432,6 +546,7 @@ export async function scenarioI(client) {
   if (!isCount(occRows, 0)) throw new ScenarioFailure('I', 'controlled occurrences survived cascade deletion');
   const totalRows = await q(client, SELECT_OCC_TOTAL_SQL);
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('I', `fixture occurrence count changed after cascade: ${JSON.stringify(totalRows)}`);
+  return successOutcome('I');
 }
 
 /**
@@ -455,6 +570,7 @@ export async function scenarioJ(client) {
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('J', `fixture occurrence count changed after household cascade: ${JSON.stringify(totalRows)}`);
   const hhCountRows = await q(client, SELECT_HH_TOTAL_SQL);
   if (!isCount(hhCountRows, 2)) throw new ScenarioFailure('J', `fixture household count changed after cascade: ${JSON.stringify(hhCountRows)}`);
+  return successOutcome('J');
 }
 /** K: legitimate same-household task reassignment succeeds and is observable. */
 export async function scenarioK(client) {
@@ -473,6 +589,7 @@ export async function scenarioK(client) {
     || String(after[0].household_id ?? '') !== HOUSEHOLD_A) {
     throw new ScenarioFailure('K', `legitimate same-household reassignment not observable in-transaction: ${JSON.stringify(after)}`);
   }
+  return successOutcome('K');
 }
 
 /**
@@ -498,6 +615,7 @@ export async function scenarioL(client) {
     column: 'household_id',
   });
   if (!m.ok) throw new ScenarioFailure('L', `unexpected rejection identity: ${m.detail}`, { cause: failure });
+  return rejectionOutcome('L', failure);
 }
 
 // R1-04: every rejection-expecting scenario carries its STRUCTURED expected
@@ -547,7 +665,7 @@ function classifyObservedViolation(value) {
  * complete application-state restoration verification.
  *
  * Returns { id, label, ok, scenarioError, observedViolation, expectedViolation,
- * rollbackFailed, restoration, restorationError }.
+ * rollbackFailed, rollbackError, restoration, restorationError }.
  *
  * R1-02: success requires an EXPLICIT, observed successful completion —
  * exception occurrence is tracked with sentinel booleans, never truthiness,
@@ -560,6 +678,18 @@ function classifyObservedViolation(value) {
  * R1-04: observedViolation is classified from the ACTUALLY thrown value and
  * expectedViolation comes from the scenario definition; observed values are
  * never reconstructed from expectations.
+ *
+ * Follow-up (WP4B-1B-R1): the scenario function MUST return an explicit,
+ * validated outcome (see validateScenarioOutcome): a missing, malformed,
+ * wrong-scenario, false or incomplete outcome is a scenario FAILURE — a
+ * no-op scenario can never masquerade as success. For expected rejections the
+ * OBSERVED identity fields come from the actual operation's outcome and are
+ * kept SEPARATE from the approved expectation; only when the scenario fn
+ * itself throws is a violation classified from its error/cause chain, so
+ * setup and ROLLBACK errors are never classified as the intended operation.
+ * Only safe structured identity fields are recorded — never raw database
+ * messages. Dual failures preserve BOTH sanitized diagnostics
+ * (scenarioError + rollbackError), including falsy operation failures.
  */
 export async function executeScenario(client, scenario) {
   // Before-capture runs outside any scenario transaction (autocommit). If the
@@ -570,21 +700,52 @@ export async function executeScenario(client, scenario) {
   // masquerade as success.
   let scenarioErrored = false;
   let scenarioError;
+  // Follow-up: ONLY errors escaping the scenario fn itself are ever classified
+  // as the intended operation's violation identity — never setup-side or
+  // ROLLBACK errors surfaced through the generic scenario error slot.
+  let fnErrored = false;
+  let fnError;
   let beganTransaction = false;
   let rollbackFailed = false;
+  let rollbackError;
+  let observedViolation = null;
   try {
     await client.query('BEGIN');
     beganTransaction = true;
-    await scenario.fn(client);
+    const outcome = await scenario.fn(client);
+    // Follow-up: the explicit outcome contract is enforced HERE, before any
+    // success can be recorded. A missing/undefined/no-op/false/malformed or
+    // wrong-scenario outcome fails the scenario.
+    const contract = validateScenarioOutcome(scenario, outcome);
+    if (!contract.ok) {
+      fnErrored = true;
+      fnError = new ScenarioFailure(
+        scenario.id,
+        `scenario outcome contract violation: ${contract.problems.join('; ')}`,
+      );
+      // A contract violation ALWAYS fails the scenario — it can never
+      // masquerade as success via a healthy restoration comparison.
+      scenarioErrored = true;
+      scenarioError = fnError;
+      // Preserve a well-formed observed identity the outcome actually carried.
+      observedViolation = outcomeIdentityFields(outcome);
+    } else if (expectsExpectedRejection(scenario)) {
+      // Successful expected rejection: retain the OBSERVED identity the actual
+      // operation produced (never reconstructed from the expectation).
+      observedViolation = outcomeIdentityFields(outcome);
+    }
   } catch (err) {
     scenarioErrored = true;
     scenarioError = err;
+    fnErrored = true;
+    fnError = err;
   }
   if (beganTransaction) {
     try {
       await client.query('ROLLBACK');
     } catch (err) {
       rollbackFailed = true;
+      rollbackError = err;
       if (!scenarioErrored) {
         scenarioErrored = true;
         scenarioError = err;
@@ -609,6 +770,11 @@ export async function executeScenario(client, scenario) {
       }
     }
   }
+  // Follow-up: violation identity is classified ONLY from the scenario fn's own
+  // error chain (cause walking), never from ROLLBACK or restoration errors.
+  if (fnErrored && observedViolation === null) {
+    observedViolation = identityFieldsOf(classifyObservedViolation(fnError));
+  }
   // Explicit success contract: every failure dimension must be absent and the
   // restoration comparison must have actually run and observed identity. An
   // empty or missing result can never be a success.
@@ -618,10 +784,24 @@ export async function executeScenario(client, scenario) {
     label: scenario.label,
     ok,
     scenarioError: scenarioErrored ? describeThrown(scenarioError) : null,
-    observedViolation: scenarioErrored ? classifyObservedViolation(scenarioError) : null,
+    observedViolation,
     expectedViolation: scenario.expectedViolation ?? null,
     rollbackFailed,
+    // Follow-up: dual failures preserve BOTH sanitized diagnostics — the
+    // operation failure (scenarioError) AND the ROLLBACK failure, including
+    // falsy operation failures (describeThrown covers null/undefined/false/0/'').
+    rollbackError: rollbackFailed ? describeThrown(rollbackError) : null,
     restoration,
     restorationError,
+  };
+}
+
+/** Structured identity fields only — raw database messages are never persisted. */
+function identityFieldsOf(classified) {
+  return {
+    sqlstate: classified.sqlstate,
+    table: classified.table,
+    constraint: classified.constraint,
+    column: classified.column,
   };
 }

@@ -95,3 +95,10 @@ Execution-safety corrections for the WP4B-1B integrity verification runner. No d
 - Regression: `node --test tools/migration-recovery/tests/` — 354/354 PASS, exit 0 (327 preserved + 27 new); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — 5/5 PASS, exit 0. Mock-only: NO live verification is claimed; approved migration SQL unchanged.
 
 Phase boundaries: WP4B-1B-R1 = this bounded execution-safety correction (self-verified, NOT independently approved); WP4B-2 = separately authorized live PostgreSQL verification (NOT started).
+
+## WP4B-1B-R1 follow-up (2026-12-18, mock-only)
+
+- **Explicit scenario outcome contract:** every scenario fn A–L returns an EXPLICIT validated outcome (`successOutcome` A/I/J/K; `rejectionOutcome` with the observed identity classified from the actual operation B–H/L); `executeScenario` rejects missing/undefined/no-op/false/wrong-scenario/incomplete outcomes before any success is recorded; the runner enforces the A–L ordered/complete contract at the stage boundary.
+- **Retained observed violation identity:** successful expected rejections retain the observed identity (sqlstate/table/constraint/column) separately from the approved expectation — individual saved sections AND `scenarioSummary`; mismatch preserved via the cause chain; only safe structured fields persisted, never raw messages.
+- **Compromised-client discard:** a client whose scenario or fixture ROLLBACK failed is marked compromised and discarded via `release(error)` — never normal `release()`; no further SQL on it; dual failures preserve both diagnostics (`scenarioError` + new `rollbackError`) including falsy operation failures.
+- Regression: `node --test tools/migration-recovery/tests/` — 362/362 PASS, exit 0 (354 preserved + 8 new); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — 5/5 PASS, exit 0. Mock-only: NO live verification is claimed; approved migration SQL unchanged.
