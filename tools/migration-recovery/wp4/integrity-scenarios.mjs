@@ -97,8 +97,8 @@ export function validateScenarioUuids() {
 // ---------------------------------------------------------------------------
 
 export class ScenarioFailure extends Error {
-  constructor(id, message) {
-    super(message);
+  constructor(id, message, options) {
+    super(message, options);
     this.name = 'ScenarioFailure';
     this.scenarioId = id;
   }
@@ -127,8 +127,14 @@ export function classifyPgError(value) {
 /**
  * Match an observed failure against a scenario's expected violation.
  *
+ * R1-04: identity matching is STRUCTURED ONLY — the observed SQLSTATE,
+ * table, column and constraint are compared field-by-field against the
+ * expectation. There is deliberately NO substring/fallback matching against
+ * the error message: a column identity that merely appears inside message
+ * text is NOT evidence.
+ *
  * @param {unknown} value - thrown/rejected value
- * @param {{ sqlstate: string, constraintNames?: string[] | null, column?: string | null }} expectation
+ * @param {{ sqlstate: string, table?: string | null, constraintNames?: string[] | null, column?: string | null }} expectation
  * @returns {{ ok: boolean, detail: string, observed: object }}
  *
  * Firing-order note: where more than one applicable foreign key can reject an
@@ -141,6 +147,11 @@ export function matchExpectedViolation(value, expectation) {
   if (observed.sqlstate !== expectation.sqlstate) {
     problems.push(`SQLSTATE ${observed.sqlstate === null ? '(missing)' : observed.sqlstate} != ${expectation.sqlstate}`);
   }
+  if (expectation.table !== undefined && expectation.table !== null) {
+    if (observed.table !== expectation.table) {
+      problems.push(`table identity ${observed.table === null ? '(missing)' : observed.table} != ${expectation.table}`);
+    }
+  }
   if (expectation.constraintNames) {
     if (!observed.constraint) {
       problems.push('missing constraint identity');
@@ -149,9 +160,8 @@ export function matchExpectedViolation(value, expectation) {
     }
   }
   if (expectation.column !== undefined && expectation.column !== null) {
-    const columnOk = observed.column === expectation.column
-      || (observed.message && observed.message.includes(expectation.column));
-    if (!columnOk) {
+    // Structured comparison only (R1-04): never substring matching.
+    if (observed.column !== expectation.column) {
       problems.push(`column identity ${observed.column === null ? '(missing)' : observed.column} != ${expectation.column}`);
     }
   }
@@ -276,8 +286,14 @@ export async function scenarioB(client) {
     failure = err;
   }
   if (!failure) throw new ScenarioFailure('B', 'unexpected success: NULL household_id accepted after 0003');
-  const m = matchExpectedViolation(failure, { sqlstate: '23502', column: 'household_id' });
-  if (!m.ok) throw new ScenarioFailure('B', `unexpected rejection identity: ${m.detail}`);
+  // R1-04: 23502 on task_occurrences.household_id requires the STRUCTURED
+  // identity fields (table + column) — never substring matching.
+  const m = matchExpectedViolation(failure, {
+    sqlstate: '23502',
+    table: 'task_occurrences',
+    column: 'household_id',
+  });
+  if (!m.ok) throw new ScenarioFailure('B', `unexpected rejection identity: ${m.detail}`, { cause: failure });
 }
 
 /** C: nonexistent household_id insertion is rejected with SQLSTATE 23503. */
@@ -474,40 +490,86 @@ export async function scenarioL(client) {
     failure = err;
   }
   if (!failure) throw new ScenarioFailure('L', 'unexpected success: NULL household_id accepted (not-null integrity missing)');
-  const m = matchExpectedViolation(failure, { sqlstate: '23502', column: 'household_id' });
-  if (!m.ok) throw new ScenarioFailure('L', `unexpected rejection identity: ${m.detail}`);
+  // R1-04: structured identity required for the 23502 rejection — never
+  // substring matching.
+  const m = matchExpectedViolation(failure, {
+    sqlstate: '23502',
+    table: 'task_occurrences',
+    column: 'household_id',
+  });
+  if (!m.ok) throw new ScenarioFailure('L', `unexpected rejection identity: ${m.detail}`, { cause: failure });
 }
 
+// R1-04: every rejection-expecting scenario carries its STRUCTURED expected
+// violation identity (sqlstate + table/column/constraint where applicable).
+// The identity is recorded in evidence OBSERVED-vs-EXPECTED; observed values
+// are classified from the actually thrown value, never reconstructed from
+// these expectations.
 export const SCENARIOS = Object.freeze([
-  Object.freeze({ id: 'A', label: 'valid same-household occurrence insertion succeeds', fn: scenarioA }),
-  Object.freeze({ id: 'B', label: 'NULL household_id insertion rejected (SQLSTATE 23502)', fn: scenarioB }),
-  Object.freeze({ id: 'C', label: 'nonexistent household_id insertion rejected (SQLSTATE 23503)', fn: scenarioC }),
-  Object.freeze({ id: 'D', label: 'cross-household occurrence insertion rejected (occurrences_task_household_fk)', fn: scenarioD }),
-  Object.freeze({ id: 'E', label: 'cross-household ownership update rejected (occurrences_task_household_fk)', fn: scenarioE }),
-  Object.freeze({ id: 'F', label: 'cross-household task reassignment rejected (occurrences_task_household_fk)', fn: scenarioF }),
-  Object.freeze({ id: 'G', label: 'nonexistent recurring task reference rejected (SQLSTATE 23503)', fn: scenarioG }),
-  Object.freeze({ id: 'H', label: 'parent task ownership reassignment rejected (occurrences_task_household_fk)', fn: scenarioH }),
-  Object.freeze({ id: 'I', label: 'existing task deletion cascades to occurrences', fn: scenarioI }),
-  Object.freeze({ id: 'J', label: 'household deletion cascades through tasks to occurrences', fn: scenarioJ }),
-  Object.freeze({ id: 'K', label: 'legitimate same-household task reassignment succeeds', fn: scenarioK }),
-  Object.freeze({ id: 'L', label: 'transaction rollback leaves complete application-state restoration', fn: scenarioL }),
+  Object.freeze({ id: 'A', label: 'valid same-household occurrence insertion succeeds', fn: scenarioA, expectedViolation: null }),
+  Object.freeze({ id: 'B', label: 'NULL household_id insertion rejected (SQLSTATE 23502)', fn: scenarioB, expectedViolation: Object.freeze({ sqlstate: '23502', table: 'task_occurrences', column: 'household_id' }) }),
+  Object.freeze({ id: 'C', label: 'nonexistent household_id insertion rejected (SQLSTATE 23503)', fn: scenarioC, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['occurrences_household_fk', 'occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'D', label: 'cross-household occurrence insertion rejected (occurrences_task_household_fk)', fn: scenarioD, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'E', label: 'cross-household ownership update rejected (occurrences_task_household_fk)', fn: scenarioE, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'F', label: 'cross-household task reassignment rejected (occurrences_task_household_fk)', fn: scenarioF, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'G', label: 'nonexistent recurring task reference rejected (SQLSTATE 23503)', fn: scenarioG, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['task_occurrences_task_id_recurring_tasks_id_fk', 'occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'H', label: 'parent task ownership reassignment rejected (occurrences_task_household_fk)', fn: scenarioH, expectedViolation: Object.freeze({ sqlstate: '23503', constraintNames: Object.freeze(['occurrences_task_household_fk']) }) }),
+  Object.freeze({ id: 'I', label: 'existing task deletion cascades to occurrences', fn: scenarioI, expectedViolation: null }),
+  Object.freeze({ id: 'J', label: 'household deletion cascades through tasks to occurrences', fn: scenarioJ, expectedViolation: null }),
+  Object.freeze({ id: 'K', label: 'legitimate same-household task reassignment succeeds', fn: scenarioK, expectedViolation: null }),
+  Object.freeze({ id: 'L', label: 'transaction rollback leaves complete application-state restoration', fn: scenarioL, expectedViolation: Object.freeze({ sqlstate: '23502', table: 'task_occurrences', column: 'household_id' }) }),
 ]);
+
+/**
+ * R1-04: classify the OBSERVED violation identity from the actually thrown
+ * error objects. When a scenario converts a database rejection into a
+ * ScenarioFailure, the underlying error is preserved as `cause`; classification
+ * walks that chain so the structured identity fields come from the operation
+ * itself — never from an expectation.
+ */
+function classifyObservedViolation(value) {
+  let current = value;
+  for (let depth = 0; depth < 4; depth += 1) {
+    const classified = classifyPgError(current);
+    if (classified.sqlstate !== null || classified.constraint !== null
+      || classified.table !== null || classified.column !== null) {
+      return classified;
+    }
+    const cause = current instanceof Error ? current.cause : undefined;
+    if (cause === undefined || cause === null) break;
+    current = cause;
+  }
+  return classifyPgError(value);
+}
 
 /**
  * Execute ONE scenario in an isolated transaction with guaranteed ROLLBACK and
  * complete application-state restoration verification.
  *
- * Returns { id, label, ok, scenarioError, rollbackFailed, restoration }.
- * A failed ROLLBACK compromises the transaction/client: it is reported and the
- * runner must stop further mutations (fail closed). Mocks prove this logic
- * only; actual PostgreSQL constraint behavior is verified in the separately
- * authorized WP4B-2 live run.
+ * Returns { id, label, ok, scenarioError, observedViolation, expectedViolation,
+ * rollbackFailed, restoration, restorationError }.
+ *
+ * R1-02: success requires an EXPLICIT, observed successful completion —
+ * exception occurrence is tracked with sentinel booleans, never truthiness,
+ * so a thrown null/undefined/false/0/'' is recorded as a FAILURE. A failed
+ * ROLLBACK compromises the transaction/client: it is reported and the runner
+ * stops further mutations (fail closed). Mocks prove this logic only; actual
+ * PostgreSQL constraint behavior is verified in the separately authorized
+ * WP4B-2 live run.
+ *
+ * R1-04: observedViolation is classified from the ACTUALLY thrown value and
+ * expectedViolation comes from the scenario definition; observed values are
+ * never reconstructed from expectations.
  */
 export async function executeScenario(client, scenario) {
   // Before-capture runs outside any scenario transaction (autocommit). If the
   // client is already compromised this throws — the runner fails closed.
   const before = await captureAllRows(client);
-  let scenarioError = null;
+  // R1-02: sentinel flags — an exception that occurred is tracked independently
+  // of its value, so falsy thrown values (null/undefined/false/0/'') can never
+  // masquerade as success.
+  let scenarioErrored = false;
+  let scenarioError;
   let beganTransaction = false;
   let rollbackFailed = false;
   try {
@@ -515,6 +577,7 @@ export async function executeScenario(client, scenario) {
     beganTransaction = true;
     await scenario.fn(client);
   } catch (err) {
+    scenarioErrored = true;
     scenarioError = err;
   }
   if (beganTransaction) {
@@ -522,7 +585,10 @@ export async function executeScenario(client, scenario) {
       await client.query('ROLLBACK');
     } catch (err) {
       rollbackFailed = true;
-      if (!scenarioError) scenarioError = err;
+      if (!scenarioErrored) {
+        scenarioErrored = true;
+        scenarioError = err;
+      }
     }
   }
   let restoration = null;
@@ -537,15 +603,23 @@ export async function executeScenario(client, scenario) {
       };
     } catch (err) {
       restorationError = describeThrown(err);
-      if (!scenarioError) scenarioError = err;
+      if (!scenarioErrored) {
+        scenarioErrored = true;
+        scenarioError = err;
+      }
     }
   }
-  const ok = !scenarioError && !rollbackFailed && restoration !== null && restoration.ok === true;
+  // Explicit success contract: every failure dimension must be absent and the
+  // restoration comparison must have actually run and observed identity. An
+  // empty or missing result can never be a success.
+  const ok = !scenarioErrored && !rollbackFailed && restoration !== null && restoration.ok === true;
   return {
     id: scenario.id,
     label: scenario.label,
     ok,
-    scenarioError: scenarioError ? describeThrown(scenarioError) : null,
+    scenarioError: scenarioErrored ? describeThrown(scenarioError) : null,
+    observedViolation: scenarioErrored ? classifyObservedViolation(scenarioError) : null,
+    expectedViolation: scenario.expectedViolation ?? null,
     rollbackFailed,
     restoration,
     restorationError,

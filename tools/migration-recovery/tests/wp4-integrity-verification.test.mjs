@@ -42,10 +42,14 @@ import {
   createIntegrityPool,
   withIntegrityClient,
   EXPECTED_ADDITIVE_COLUMN_METADATA,
+  EVIDENCE_WP4_DIR as RUNNER_EVIDENCE_WP4_DIR,
+  SUPPORTED_INTEGRITY_COMMANDS,
+  integrityExecutionMode,
 } from '../wp4/run-integrity-verification.mjs';
 import {
   SCEN,
   SCENARIOS,
+  ScenarioFailure,
   executeScenario,
   classifyPgError,
   matchExpectedViolation,
@@ -57,6 +61,13 @@ import {
   EXPECTED_WP4_EXPLICIT_INDEXES,
   EXPECTED_PKEY_INDEXES,
 } from '../wp4/integrity-catalog.mjs';
+import {
+  APPROVED_SQL_HASHES,
+  APPROVED_SNAPSHOT_HASHES,
+} from '../wp4/integrity-candidate.mjs';
+import { UpgradeEvidenceRun } from '../wp2b-evidence.mjs';
+import { registerSecret } from '../safe-report.mjs';
+import cp from 'node:child_process';
 import {
   FIXTURES,
   FIXTURE_INSERT_ORDER,
@@ -80,7 +91,9 @@ process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WP4_MIGRATIONS = path.join(HERE, '..', 'wp4', 'migrations');
-const EVIDENCE_WP4_DIR = path.join(HERE, '..', 'wp4', 'evidence-wp4');
+// R1-04: the approved WP4 evidence root is tools/migration-recovery/evidence-wp4/
+// (sibling of evidence-wp2b/evidence-wp3), NOT nested under wp4/.
+const EVIDENCE_WP4_DIR = path.join(HERE, '..', 'evidence-wp4');
 const sha256File = (p) =>
   crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const HASH_0000 = sha256File(path.join(WP4_MIGRATIONS, '0000_mean_spectrum.sql'));
@@ -789,6 +802,10 @@ test('the runner exports the documented core surface', () => {
   assert.equal(typeof integrityScenarioStage, 'function');
   assert.equal(typeof createIntegrityPool, 'function');
   assert.equal(typeof withIntegrityClient, 'function');
+  assert.equal(typeof integrityExecutionMode, 'function');
+  assert.ok(Array.isArray(SUPPORTED_INTEGRITY_COMMANDS));
+  assert.deepEqual([...SUPPORTED_INTEGRITY_COMMANDS], ['target-protection', 'preflight', 'all']);
+  assert.equal(typeof EVIDENCE_WP4_DIR, 'string');
   assert.ok(Array.isArray(INTEGRITY_EVIDENCE_STAGES));
   assert.equal(INTEGRITY_EVIDENCE_STAGES.length, 11);
   assert.equal(typeof EXPECTED_ADDITIVE_COLUMN_METADATA, 'object');
@@ -1093,17 +1110,23 @@ test('a failed ROLLBACK stops further scenario mutations (fail closed)', async (
   const harness = integrityHarness({ rollbackThrows: true });
   useMocks(harness);
   configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
   const cap = captureConsole();
-  // The scenario stage fails closed at scenario A; coreIntegrityScenario does
-  // NOT throw (scenario failures are recorded checks), so this resolves.
-  await cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: realMigrate, evidence: null }));
-  const failed = failedChecks();
-  assert.ok(failed.some((r) => r.label.startsWith('scenario A:')),
-    `expected scenario A to fail closed, got: ${failed.map((r) => r.label).join('; ')}`);
-  // The stage stopped at A: no later scenario was mutated or recorded.
-  const recorded = getCheckResults();
-  assert.ok(recorded.every((r) => !/^scenario [B-L]:/.test(r.label)),
-    `stage must stop at the first failed scenario, recorded: ${recorded.map((r) => r.label).join('; ')}`);
+  // R1-02: a failed ROLLBACK compromises the client — the core must REJECT
+  // before any further client use, repeatability or PASS.
+  await assert.rejects(
+    cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: countingMigrate, evidence: null })),
+    (err) => !!err && err.name === 'MandatoryPreconditionError',
+  );
+  // Exactly four migrator invocations (baseline, additive, backfill, integrity)
+  // — the repeated baseline invocation never runs after the failed rollback.
+  assert.equal(migrateCalls, 4, 'scenario failure must stop before the repeatability stage');
+  // No SQL is issued after the failed rollback.
+  const queries = harness.mock.state.queries;
+  assert.match(queries[queries.length - 1], /^rollback$/i,
+    'the failed rollback must be the last SQL issued on the compromised client');
+  assert.ok(failedChecks().some((r) => r.label.startsWith('scenario A:')));
   assertNoSecret(cap.lines.join('\n'));
 });
 test('a wrong-SQLSTATE rejection is recorded as a scenario failure and stops the stage', async () => {
@@ -1113,12 +1136,19 @@ test('a wrong-SQLSTATE rejection is recorded as a scenario failure and stops the
   const harness = integrityHarness({ wrongNullErrorCode: '23503' });
   useMocks(harness);
   configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
   const cap = captureConsole();
-  await cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: realMigrate, evidence: null }));
-  const failed = failedChecks();
-  assert.ok(failed.some((r) => r.label.startsWith('scenario B:')),
-    `expected scenario B to fail on the wrong SQLSTATE, got: ${failed.map((r) => r.label).join('; ')}`);
-  assert.ok(failed.every((r) => !r.label.startsWith('scenario A:')),
+  // R1-02: the failed scenario result must reject the core before any further
+  // client use, repeatability or PASS.
+  await assert.rejects(
+    cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: countingMigrate, evidence: null })),
+    (err) => !!err && err.name === 'MandatoryPreconditionError',
+  );
+  assert.equal(migrateCalls, 4, 'scenario failure must stop before the repeatability stage');
+  assert.ok(failedChecks().some((r) => r.label.startsWith('scenario B:')),
+    `expected scenario B to fail on the wrong SQLSTATE, got: ${failedChecks().map((r) => r.label).join('; ')}`);
+  assert.ok(failedChecks().every((r) => !r.label.startsWith('scenario A:')),
     'scenario A (valid insertion) must still pass');
   const recorded = getCheckResults();
   assert.ok(recorded.every((r) => !/^scenario [C-L]:/.test(r.label)),
@@ -1133,11 +1163,17 @@ test('an unexpected-success insertion is recorded as a scenario failure and stop
   const harness = integrityHarness({ noIntegrityEnforcement: true });
   useMocks(harness);
   configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
   const cap = captureConsole();
-  await cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: realMigrate, evidence: null }));
-  const failed = failedChecks();
-  assert.ok(failed.some((r) => r.label.startsWith('scenario B:')),
-    `expected scenario B to fail on unexpected success, got: ${failed.map((r) => r.label).join('; ')}`);
+  // R1-02: the failed scenario result must reject the core before any further
+  // client use, repeatability or PASS.
+  await assert.rejects(
+    cap.run(() => coreIntegrityScenario({ client: harness.mock.client, migrateFn: countingMigrate, evidence: null })),
+    (err) => !!err && err.name === 'MandatoryPreconditionError',
+  );
+  assert.equal(migrateCalls, 4, 'scenario failure must stop before the repeatability stage');
+  assert.ok(failedChecks().some((r) => r.label.startsWith('scenario B:')));
   const recorded = getCheckResults();
   assert.ok(recorded.every((r) => !/^scenario [C-L]:/.test(r.label)),
     `stage must stop at scenario B, recorded: ${recorded.map((r) => r.label).join('; ')}`);
@@ -1272,4 +1308,576 @@ test('a failed run finalizes FAIL evidence, never PASS', async () => {
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+// ===========================================================================
+// WP4B-1B-R1 execution-safety corrections (R1-01…R1-04) — mock-only.
+// All fault injection uses synthetic fixtures/mocks; scratch output uses
+// exclusively owned system temp directories outside the repository.
+// ===========================================================================
+
+// ---------------------------------------------------------------------------
+// R1-01 — no implicit live action: strict command contract
+// ---------------------------------------------------------------------------
+
+test('R1-01: executeIntegrityCommand rejects absent, empty and unknown commands with usage and exit 2', async () => {
+  const cap = captureConsole();
+  await cap.run(async () => {
+    assert.equal(await executeIntegrityCommand(), 2);
+    assert.equal(await executeIntegrityCommand(''), 2);
+    assert.equal(await executeIntegrityCommand('not-a-real-command'), 2);
+    assert.equal(await executeIntegrityCommand(null), 2);
+  });
+  assert.equal(cap.lines.length, 4,
+    `expected exactly one usage message per rejected command, got: ${cap.lines.length}`);
+  for (const line of cap.lines) {
+    assert.match(line, /Usage: node run-integrity-verification\.mjs <command>/);
+  }
+  // R1-01: arbitrary input is never echoed.
+  assert.ok(!cap.lines.join('\n').includes('not-a-real-command'));
+  assert.deepEqual(failedChecks(), []);
+});
+
+test('R1-01: the CLI subprocess rejects absent, empty, unknown and extra arguments (scrubbed env)', () => {
+  const runner = path.join(HERE, '..', 'wp4', 'run-integrity-verification.mjs');
+  const scrubbedEnv = { ...process.env };
+  for (const key of Object.keys(scrubbedEnv)) {
+    if (key.startsWith('HEARTH_')) delete scrubbedEnv[key];
+  }
+  const run = (args) => {
+    const r = cp.spawnSync(process.execPath, [runner, ...args], {
+      env: scrubbedEnv,
+      encoding: 'utf8',
+      timeout: 30000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}` };
+  };
+  const absent = run([]);
+  assert.equal(absent.status, 2);
+  assert.match(absent.out, /Usage/);
+  const emptyArg = run(['']);
+  assert.equal(emptyArg.status, 2);
+  assert.match(emptyArg.out, /Usage/);
+  const unknown = run(['definitely-not-a-command']);
+  assert.equal(unknown.status, 2);
+  assert.match(unknown.out, /Usage/);
+  assert.ok(!unknown.out.includes('definitely-not-a-command'),
+    'arbitrary input must never be echoed');
+  const extra = run(['all', 'extra']);
+  assert.equal(extra.status, 2);
+  assert.match(extra.out, /Usage/);
+});
+
+test('R1-01: connected commands validate the target before any pool access (fail-fast pool spy)', async () => {
+  const saved = process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL;
+  const cap = captureConsole();
+  try {
+    configureSeams({
+      poolFactory: () => { throw new Error('POOL_MUST_NOT_BE_CREATED'); },
+      evidenceDir: null,
+    });
+    delete process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL;
+    await cap.run(async () => {
+      assert.equal(await executeIntegrityCommand('preflight'), 1);
+      assert.equal(await executeIntegrityCommand('all'), 1);
+    });
+  } finally {
+    if (saved !== undefined) process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = saved;
+  }
+  // The pool factory must never have been reached: target validation fails
+  // closed BEFORE any pool creation.
+  assert.ok(!cap.lines.join('\n').includes('POOL_MUST_NOT_BE_CREATED'),
+    'pool creation must be gated behind target validation');
+});
+
+test('R1-01: the core gates a failed target-protection outcome before any migration', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
+  const harness = integrityHarness();
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null, targetProtection: () => false });
+  try {
+    await assert.rejects(
+      () => coreIntegrityScenario({ client: harness.mock.client, migrateFn: countingMigrate, evidence: null }),
+      (err) => !!err && err.name === 'MandatoryPreconditionError',
+    );
+  } finally {
+    resetSeams();
+    clearCheckResults();
+  }
+  assert.equal(migrateCalls, 0, 'the target-protection gate must precede every migration');
+  assert.ok(!harness.mock.state.queries.some((q) => q.startsWith('insert into')),
+    'no fixture or scenario operation may run after a failed target-protection gate');
+});
+
+test('R1-01: per-run check results are cleared at the command boundary', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const failing = integrityHarness({ rollbackThrows: true });
+  useMocks(failing);
+  assert.equal(await executeIntegrityCommand('all'), 1);
+  assert.ok(failedChecks().length > 0);
+  // The next run starts with a clean per-run record — no inherited failures.
+  const clean = integrityHarness();
+  useMocks(clean);
+  assert.equal(await executeIntegrityCommand('all'), 0);
+  assert.deepEqual(failedChecks(), []);
+});
+
+test('R1-01: the runner never claims Docker inspection', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('preflight'));
+  assert.equal(code, 0);
+  const labels = getCheckResults().map((r) => r.label).join('\n');
+  assert.ok(!labels.includes('docker inspect'));
+  assert.ok(!labels.includes('verified via docker'));
+});
+// ---------------------------------------------------------------------------
+// R1-02 — stop on the first failed/incomplete scenario result
+// ---------------------------------------------------------------------------
+
+test('R1-02: executeScenario treats thrown falsy values as failures', async () => {
+  for (const falsy of [null, undefined, false, 0, '']) {
+    const mock = integrityMock();
+    const result = await executeScenario(mock.client, {
+      id: 'X',
+      label: 'falsy throw probe',
+      expectedViolation: null,
+      fn: async () => { throw falsy; },
+    });
+    assert.equal(result.ok, false, `thrown ${String(falsy)} must be recorded as a failure`);
+    assert.equal(result.rollbackFailed, false);
+    assert.equal(result.restoration.ok, true);
+  }
+});
+
+test('R1-02: a setup failure is recorded as a failure, never confused with an expected rejection', async () => {
+  const mock = integrityMock();
+  const result = await executeScenario(mock.client, {
+    id: 'SETUP',
+    label: 'setup failure probe',
+    expectedViolation: { sqlstate: '23503', constraintNames: ['occurrences_task_household_fk'] },
+    fn: async () => {
+      // Setup precondition fails before the expected operation ever runs.
+      throw new ScenarioFailure('SETUP', 'setup precondition failure');
+    },
+  });
+  assert.equal(result.ok, false);
+  assert.ok(result.scenarioError.includes('setup precondition failure'));
+  // No PostgreSQL violation identity was observed — the failure is never
+  // reconstructed as one.
+  assert.equal(result.observedViolation.sqlstate, null);
+  assert.equal(result.expectedViolation.sqlstate, '23503');
+});
+
+test('R1-02: a failed ROLLBACK is recorded and no restoration capture is attempted', async () => {
+  const mock = integrityMock({ rollbackThrows: true });
+  const result = await executeScenario(mock.client, {
+    id: 'RB',
+    label: 'rollback failure probe',
+    expectedViolation: null,
+    fn: async () => { /* succeeds */ },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.rollbackFailed, true);
+  assert.equal(result.restoration, null);
+  // No SQL is issued after the failed rollback.
+  const queries = mock.state.queries;
+  assert.match(queries[queries.length - 1], /^rollback$/i);
+});
+
+test('R1-02: a failed restoration capture is recorded as a scenario failure', async () => {
+  const mock = integrityMock();
+  let rolledBack = false;
+  const wrapper = {
+    async query(sql) {
+      const res = await mock.client.query(sql);
+      if (/^\s*rollback/i.test(sql)) rolledBack = true;
+      if (rolledBack && /^\s*select/i.test(sql)) {
+        throw new Error('restoration capture failure');
+      }
+      return res;
+    },
+  };
+  const result = await executeScenario(wrapper, {
+    id: 'RESTORE',
+    label: 'restoration failure probe',
+    expectedViolation: null,
+    fn: async () => { /* succeeds */ },
+  });
+  assert.equal(result.ok, false);
+  assert.ok(result.restorationError, 'restoration failure must be recorded');
+  assert.ok(result.scenarioError);
+});
+
+test('R1-02: combined scenario and rollback failures are both recorded and stop the stage', async () => {
+  const mock = integrityMock({ rollbackThrows: true });
+  const result = await executeScenario(mock.client, {
+    id: 'COMBO',
+    label: 'combined failure probe',
+    expectedViolation: null,
+    fn: async () => { throw new Error('scenario operation failure'); },
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.rollbackFailed, true);
+  assert.ok(result.scenarioError);
+  // No restoration capture is attempted on a compromised transaction.
+  assert.equal(result.restoration, null);
+});
+
+test('R1-02: a failed scenario rejects the command with exactly four migrator invocations', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness({ wrongNullErrorCode: '23503' });
+  useMocks(harness);
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
+  configureSeams({ migrateFn: countingMigrate });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+  assert.equal(migrateCalls, 4,
+    'a failed scenario must stop before the repeatability baseline invocation');
+  assertNoSecret(cap.lines.join('\n'));
+});
+// ---------------------------------------------------------------------------
+// R1-03 — resource cleanup failures are preserved and bounded
+// ---------------------------------------------------------------------------
+
+test('R1-03: a failed client.release() is never swallowed (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  harness.mock.client.release = () => { throw new Error('release failure'); };
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+  assertNoSecret(cap.lines.join('\n'));
+});
+
+test('R1-03: a rejecting pool.end() is never swallowed (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const pool = {
+    async connect() { return harness.mock.client; },
+    async end() { throw new Error('end failure'); },
+  };
+  configureSeams({ poolFactory: () => pool });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1);
+});
+
+test('R1-03: primary and cleanup failures are preserved together (AggregateError)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const primary = new Error('primary failure');
+  const releaseFailure = new Error('release failure');
+  const endFailure = new Error('end failure');
+  harness.mock.client.release = () => { throw releaseFailure; };
+  const pool = {
+    async connect() { return harness.mock.client; },
+    async end() { throw endFailure; },
+  };
+  configureSeams({ poolFactory: () => pool });
+  await assert.rejects(
+    () => withIntegrityClient(async () => { throw primary; }),
+    (err) => {
+      assert.ok(err instanceof AggregateError, 'combined failures must be preserved');
+      assert.equal(err.errors.length, 3);
+      assert.strictEqual(err.errors[0], primary);
+      assert.ok(err.errors.includes(releaseFailure));
+      assert.ok(err.errors.includes(endFailure));
+      return true;
+    },
+  );
+});
+
+test('R1-03: a failed connect still attempts bounded pool shutdown', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  let endCalls = 0;
+  const pool = {
+    async connect() { throw new Error('connect failure'); },
+    async end() { endCalls += 1; },
+  };
+  configureSeams({ poolFactory: () => pool });
+  await assert.rejects(() => withIntegrityClient(async () => {}), /connect failure/);
+  assert.equal(endCalls, 1, 'pool shutdown must still be attempted when connect fails');
+});
+
+test('R1-03: shutdown cannot wait indefinitely on a client whose release failed', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  configureSeams({
+    poolFactory: () => ({
+      async connect() { return { release: () => { throw new Error('release failure'); } }; },
+      end: () => new Promise(() => {}), // never settles
+    }),
+    evidenceDir: null,
+    shutdownTimeoutMs: 50,
+  });
+  const started = Date.now();
+  await assert.rejects(() => withIntegrityClient(async () => {}));
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 10000, `bounded shutdown must not hang indefinitely (elapsed ${elapsed}ms)`);
+});
+
+test('R1-03: insertIntegrityFixtures preserves a failed ROLLBACK alongside the original error', async () => {
+  let insertAttempts = 0;
+  const failingClient = {
+    async query(sql) {
+      const text = String(sql).trim().toLowerCase();
+      if (text.startsWith('insert')) {
+        insertAttempts += 1;
+        throw new Error('insert failure');
+      }
+      if (text.startsWith('rollback')) throw new Error('rollback failure');
+      return { rows: [] };
+    },
+  };
+  await assert.rejects(
+    () => insertIntegrityFixtures(failingClient),
+    (err) => {
+      assert.ok(err instanceof AggregateError, 'combined insert+rollback failure must be preserved');
+      assert.equal(err.errors.length, 2);
+      assert.ok(err.errors[0].message.includes('insert failure'));
+      assert.ok(err.errors[1].message.includes('rollback failure'));
+      return true;
+    },
+  );
+  assert.ok(insertAttempts >= 1);
+  // A successful ROLLBACK still rethrows the original error unchanged.
+  const cleanRollbackClient = {
+    async query(sql) {
+      if (String(sql).trim().toLowerCase().startsWith('insert')) throw new Error('insert failure');
+      return { rows: [] };
+    },
+  };
+  await assert.rejects(() => insertIntegrityFixtures(cleanRollbackClient), /insert failure/);
+});
+// ---------------------------------------------------------------------------
+// R1-04 — evidence integrity: mock/live distinction, pinned candidate
+// identity, observed-vs-expected violation identity, no row dumps, and
+// injected evidence failures failing closed.
+// ---------------------------------------------------------------------------
+
+test('R1-04: execution mode distinguishes mock from live', () => {
+  assert.equal(integrityExecutionMode(), 'LIVE'); // production default seams
+  configureSeams({ poolFactory: () => ({}) });
+  assert.equal(integrityExecutionMode(), 'MOCK');
+  resetSeams();
+  assert.equal(integrityExecutionMode(), 'LIVE');
+});
+
+test('R1-04: the saved evidence record pins candidate identity and distinguishes mock execution', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 0);
+    const runs = fs.readdirSync(tmp);
+    assert.equal(runs.length, 1, `expected one evidence run dir, got: ${runs.join(', ')}`);
+    const raw = fs.readFileSync(path.join(tmp, runs[0], 'evidence.json'), 'utf8');
+    const doc = JSON.parse(raw);
+    assert.equal(doc.status, 'PASS');
+    assert.equal(doc.sections.runIdentity.executionMode, 'MOCK');
+    assert.equal(doc.sections.staticCandidateVerification.executionMode, 'MOCK');
+    // Pinned candidate source identity is recorded (observed constants).
+    assert.deepEqual(doc.sections.staticCandidateVerification.candidateSource.sqlHashes, APPROVED_SQL_HASHES);
+    assert.deepEqual(doc.sections.staticCandidateVerification.candidateSource.snapshotHashes, APPROVED_SNAPSHOT_HASHES);
+    assert.ok(Array.isArray(doc.sections.staticCandidateVerification.checks)
+      && doc.sections.staticCandidateVerification.checks.length > 0,
+      'the candidate verification check list must be recorded');
+    // No full row dumps: observed counts only.
+    const preState = doc.sections.preIntegrityApplicationState;
+    assert.ok(preState.rowCountByTable, 'per-table row counts must be recorded');
+    assert.equal(preState.rows, undefined, 'full row dumps must never be persisted');
+    const ownership = doc.sections.backfillOwnership;
+    assert.ok(typeof ownership.rowCount === 'number');
+    assert.ok(ownership.byHousehold && typeof ownership.byHousehold === 'object');
+    assert.equal(ownership.rows, undefined, 'full row dumps must never be persisted');
+    assertNoSecret(raw);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1-04: observed violation identity is classified from the operation, never reconstructed from expectations', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness({ wrongNullErrorCode: '23503' });
+  useMocks(harness);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const runs = fs.readdirSync(tmp);
+    assert.equal(runs.length, 1);
+    const raw = fs.readFileSync(path.join(tmp, runs[0], 'evidence.json'), 'utf8');
+    const doc = JSON.parse(raw);
+    assert.equal(doc.status, 'FAIL');
+    // Scenario B: observed SQLSTATE 23503 (from the operation), expected 23502.
+    const b = doc.sections.scenarioB;
+    assert.ok(b, 'the failed scenario must be recorded in evidence');
+    assert.equal(b.ok, false);
+    assert.equal(b.observedViolation.sqlstate, '23503');
+    assert.equal(b.expectedViolation.sqlstate, '23502');
+    // Missing stages can never finalize PASS: the record reflects the stopped
+    // stage plan (repeatability was never reached).
+    assert.ok(doc.stagePlan.includes('repeatability'));
+    assert.ok(!doc.stagesReached.includes('repeatability'));
+    assertNoSecret(raw);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+test('R1-04: an injected evidence write failure fails closed before any pool or migration', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+  const blocker = path.join(tmp, 'not-a-directory');
+  fs.writeFileSync(blocker, 'blocker');
+  let migrateCalls = 0;
+  const countingMigrate = (...args) => { migrateCalls += 1; return realMigrate(...args); };
+  configureSeams({
+    migrateFn: countingMigrate,
+    poolFactory: () => { throw new Error('POOL_MUST_NOT_BE_CREATED'); },
+    evidenceDir: blocker,
+  });
+  try {
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    assert.equal(migrateCalls, 0, 'evidence failure must fail closed before any migration');
+    assert.ok(!cap.lines.join('\n').includes('POOL_MUST_NOT_BE_CREATED'),
+      'the pool must never be created when evidence initialisation fails');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1-04: an injected evidence serialization failure fails closed (exit 1, never 0)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+  const origRecord = UpgradeEvidenceRun.prototype.record;
+  UpgradeEvidenceRun.prototype.record = function (name, value) {
+    if (name === 'scenarioSummary') throw new Error('injected serialization failure');
+    return origRecord.call(this, name, value);
+  };
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+  } finally {
+    UpgradeEvidenceRun.prototype.record = origRecord;
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1-04: injected PASS and FAIL finalization failures fail closed (exit 1, never 0)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const origPass = UpgradeEvidenceRun.prototype.finalizePass;
+  const origFail = UpgradeEvidenceRun.prototype.finalizeFail;
+  // PASS finalization failure.
+  UpgradeEvidenceRun.prototype.finalizePass = function () {
+    throw new Error('injected finalization failure');
+  };
+  try {
+    const harness = integrityHarness();
+    useMocks(harness);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+    try {
+      configureSeams({ evidenceDir: tmp });
+      const cap = captureConsole();
+      const code = await cap.run(() => executeIntegrityCommand('all'));
+      assert.equal(code, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  } finally {
+    UpgradeEvidenceRun.prototype.finalizePass = origPass;
+  }
+  // FAIL finalization failure must never be silently swallowed either.
+  UpgradeEvidenceRun.prototype.finalizeFail = function () {
+    throw new Error('injected finalization failure');
+  };
+  try {
+    const harness = integrityHarness({ rollbackThrows: true });
+    useMocks(harness);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+    try {
+      configureSeams({ evidenceDir: tmp });
+      const cap = captureConsole();
+      const code = await cap.run(() => executeIntegrityCommand('all'));
+      assert.equal(code, 1);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  } finally {
+    UpgradeEvidenceRun.prototype.finalizeFail = origFail;
+  }
+});
+test('R1-04: nested synthetic secrets are sanitized in saved evidence and console output', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  registerSecret('nested-synthetic-secret-xyz');
+  const harness = integrityHarness();
+  useMocks(harness);
+  const nested = new AggregateError(
+    [new Error('connection detail nested-synthetic-secret-xyz')],
+    'nested aggregate carrying a synthetic secret',
+  );
+  const pool = {
+    async connect() { return harness.mock.client; },
+    async end() { throw nested; },
+  };
+  configureSeams({ poolFactory: () => pool });
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'wp4b1b-r1-evidence-'));
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    const runs = fs.readdirSync(tmp);
+    assert.equal(runs.length, 1);
+    const raw = fs.readFileSync(path.join(tmp, runs[0], 'evidence.json'), 'utf8');
+    assert.ok(!raw.includes('nested-synthetic-secret-xyz'),
+      'saved evidence must be sanitized at the recorded-value boundary');
+    assert.ok(!cap.lines.join('\n').includes('nested-synthetic-secret-xyz'),
+      'console output must be sanitized');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1-04: the WP4 evidence root is the approved tools/migration-recovery/evidence-wp4/ location', () => {
+  assert.equal(RUNNER_EVIDENCE_WP4_DIR, EVIDENCE_WP4_DIR);
+  assert.equal(RUNNER_EVIDENCE_WP4_DIR, path.join(HERE, '..', 'evidence-wp4'));
+  assert.ok(!RUNNER_EVIDENCE_WP4_DIR.split(path.sep).includes('wp4'),
+    'the evidence root must not be nested under the wp4/ module directory');
+  const gitignore = fs.readFileSync(path.join(HERE, '..', '..', '..', '.gitignore'), 'utf8');
+  const lines = gitignore.split(/\r?\n/);
+  assert.ok(lines.includes('/tools/migration-recovery/evidence-wp4/'),
+    'the root .gitignore must carry a rule for the approved evidence location');
+  assert.ok(!lines.includes('/tools/migration-recovery/wp4/evidence-wp4/'),
+    'the old nested rule must be removed');
+});
+
+test('preservation: existing evidence roots are not moved or removed by these corrections', () => {
+  assert.ok(fs.existsSync(path.join(HERE, '..', 'evidence')),
+    'tools/migration-recovery/evidence/ must still exist');
+  assert.ok(fs.existsSync(path.join(HERE, '..', 'evidence-wp2b')),
+    'tools/migration-recovery/evidence-wp2b/ must still exist');
+  assert.ok(fs.existsSync(path.join(HERE, '..', 'evidence-wp3')),
+    'tools/migration-recovery/evidence-wp3/ must still exist');
+  // The old (incorrect) nested WP4 evidence location must not exist.
+  assert.equal(fs.existsSync(path.join(HERE, '..', 'wp4', 'evidence-wp4')), false);
 });

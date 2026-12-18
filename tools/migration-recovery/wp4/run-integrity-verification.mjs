@@ -54,6 +54,8 @@ import {
   verifyIntegrityCandidate,
   withStagedMigrationPrefix,
   APPROVED_SQL_HASHES,
+  APPROVED_SNAPSHOT_HASHES,
+  APPROVED_JOURNAL,
 } from './integrity-candidate.mjs';
 import {
   captureCatalog,
@@ -98,9 +100,12 @@ import {
 
 const HERE = path.dirname(url.fileURLToPath(import.meta.url));
 const WP4_MIGRATIONS = path.join(HERE, 'migrations');
-// Run-scoped, collision-safe evidence root for WP4B integrity runs. Created
-// lazily on the first LIVE run only — never by tests (evidenceDir: null).
-const EVIDENCE_WP4_DIR = path.join(HERE, 'evidence-wp4');
+// Run-scoped, collision-safe evidence root for WP4B integrity runs — the
+// approved location tools/migration-recovery/evidence-wp4/ (sibling of
+// evidence-wp2b/evidence-wp3; R1-04 path correction: the initial
+// implementation wrongly nested it under wp4/). Created lazily on the first
+// LIVE run only — never by tests (evidenceDir: null).
+export const EVIDENCE_WP4_DIR = path.join(HERE, '..', 'evidence-wp4');
 
 // Ordered verification stages of the WP4B workflow. Evidence records which
 // stages were ACTUALLY reached; unreached phases are never fabricated. An
@@ -194,7 +199,12 @@ export function createIntegrityPool(candidate) {
   });
 }
 
-const seams = {
+// R1-01: the bounded shutdown window (ms) for withIntegrityClient. Shutdown
+// can NEVER wait indefinitely on a client whose release() failed: pool.end()
+// is raced against this window and a timeout is itself a cleanup failure.
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
+
+const seamDefaults = Object.freeze({
   poolFactory: createIntegrityPool,
   evidenceDir: EVIDENCE_WP4_DIR,
   // Production default: the real installed Drizzle migrator. Regression tests
@@ -203,17 +213,101 @@ const seams = {
   // Production default: the deterministic fixture dataset. Tests may inject
   // corrupted variants to prove fail-closed behaviour BEFORE any migration.
   fixtures: FIXTURES,
-};
+  // Production default: the real target-protection scenario. Tests may inject
+  // a failing variant to prove the R1-01 gate blocks all subsequent operations.
+  targetProtection: scenarioIntegrityTargetProtection,
+  shutdownTimeoutMs: DEFAULT_SHUTDOWN_TIMEOUT_MS,
+});
+
+const seams = { ...seamDefaults };
 
 export function configureSeams(overrides) {
   Object.assign(seams, overrides);
 }
 
 export function resetSeams() {
-  seams.poolFactory = createIntegrityPool;
-  seams.evidenceDir = EVIDENCE_WP4_DIR;
-  seams.migrateFn = (db, config) => migrate(db, config);
-  seams.fixtures = FIXTURES;
+  Object.assign(seams, seamDefaults);
+}
+
+/**
+ * R1-04: explicitly distinguish mock from live in the saved record. The honest
+ * production signal is the pool factory: only the real pg pool factory (the
+ * production default seam) can reach a live database.
+ */
+export function integrityExecutionMode() {
+  return seams.poolFactory === seamDefaults.poolFactory ? 'LIVE' : 'MOCK';
+}
+
+/**
+ * R1-01: candidate source identity for the evidence record — the independently
+ * pinned SHA-256 values and journal identity of the approved WP4 candidate
+ * assembly. These are observed pinned constants, never reconstructed from
+ * verification outcomes.
+ */
+function candidateSourceIdentity() {
+  return {
+    migrationsDir: WP4_MIGRATIONS,
+    sqlHashes: { ...APPROVED_SQL_HASHES },
+    snapshotHashes: { ...APPROVED_SNAPSHOT_HASHES },
+    journal: {
+      version: APPROVED_JOURNAL.version,
+      dialect: APPROVED_JOURNAL.dialect,
+      entries: APPROVED_JOURNAL.entries.map((e) => ({
+        idx: e.idx,
+        tag: e.tag,
+        when: e.when,
+        breakpoints: e.breakpoints,
+      })),
+    },
+  };
+}
+
+/**
+ * R1-03/R1-04: sanitize thrown values for reporting, flattening nested
+ * AggregateError entries so combined failures keep BOTH primary and secondary
+ * identity while every component passes through safe-report redaction. Raw
+ * database errors and credentials never reach recorded output.
+ */
+function describeErrorTree(value, depth = 0) {
+  if (value instanceof AggregateError && Array.isArray(value.errors) && depth < 4) {
+    return value.errors.map((e) => describeErrorTree(e, depth + 1)).join(' | ');
+  }
+  return describeThrown(value);
+}
+
+function describeErrorTreeList(values) {
+  return values.map((v) => describeErrorTree(v)).join(' | ');
+}
+
+/**
+ * R1-03: bounded pool shutdown — shutdown can never wait indefinitely on a
+ * client whose release() failed. pool.end() is raced against the configured
+ * shutdown window; a timeout is itself a cleanup failure.
+ */
+async function endPoolBounded(pool) {
+  const timeoutMs = typeof seams.shutdownTimeoutMs === 'number' && seams.shutdownTimeoutMs > 0
+    ? seams.shutdownTimeoutMs
+    : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`pool shutdown did not complete within the bounded shutdown window (${timeoutMs}ms)`));
+    }, timeoutMs);
+  });
+  let endPromise;
+  try {
+    endPromise = Promise.resolve().then(() => pool.end());
+  } catch (err) {
+    endPromise = Promise.reject(err);
+  }
+  // If the bounded window wins the race, a later end() settlement must never
+  // surface as an unhandled rejection.
+  endPromise.catch(() => {});
+  try {
+    await Promise.race([endPromise, timeout]);
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
 }
 
 function requireIntegrityTargetUrl() {
@@ -228,26 +322,51 @@ function requireIntegrityTargetUrl() {
  * Explicit physical-connection checkout (same contract as the WP2A/WP2B
  * runners): a dedicated PoolClient is used for identity verification,
  * mandatory preconditions, migration execution, fixture insertion, scenario
- * execution and all verification; released in finally; pool ended after
- * release, including failure paths.
+ * execution and all verification.
+ *
+ * R1-03: cleanup ALWAYS runs and cleanup failures are NEVER swallowed. A
+ * failed client.release() or a rejecting pool.end() is preserved (combined
+ * failures throw AggregateError([primary, ...cleanup])); combined failures can
+ * never yield success. Shutdown cannot wait indefinitely on a client whose
+ * release failed: pool.end() is raced against a bounded shutdown window.
  */
 export async function withIntegrityClient(fn) {
   requireIntegrityTargetUrl(); // fail closed on invalid/missing config
   const pool = seams.poolFactory(process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL);
   let client = null;
+  let primaryError;
+  let hasPrimaryError = false;
+  let result;
   try {
     client = await pool.connect();
-    return await fn(client, pool);
-  } finally {
-    if (client) {
-      try {
-        client.release();
-      } catch {
-        // A release error must not mask the primary failure.
-      }
-    }
-    await pool.end().catch(() => {});
+    result = await fn(client, pool);
+  } catch (err) {
+    primaryError = err;
+    hasPrimaryError = true;
   }
+  // Cleanup always runs; every cleanup failure is collected, never swallowed.
+  const cleanupErrors = [];
+  if (client) {
+    try {
+      client.release();
+    } catch (err) {
+      cleanupErrors.push(err);
+    }
+  }
+  try {
+    await endPoolBounded(pool);
+  } catch (err) {
+    cleanupErrors.push(err);
+  }
+  if (cleanupErrors.length > 0) {
+    // Combined failures can never yield success: both the primary failure (if
+    // any) and every cleanup failure are preserved.
+    if (!hasPrimaryError && cleanupErrors.length === 1) throw cleanupErrors[0];
+    const errors = hasPrimaryError ? [primaryError, ...cleanupErrors] : cleanupErrors;
+    throw new AggregateError(errors, describeErrorTreeList(errors));
+  }
+  if (hasPrimaryError) throw primaryError;
+  return result;
 }
 // ---------------------------------------------------------------------------
 // Read-only SQL used against the checked-out client
@@ -266,9 +385,10 @@ export async function integrityIdentityChecks(client) {
   mandatoryCheck('identity: connected user is hearth_integrity_test',
     identity.usr === 'hearth_integrity_test', `current_user=${identity.usr}`);
   // inet_server_port() reports the container-internal listen port (5432).
-  // The host mapping 127.0.0.1:5437 -> container 5432 is verified via
-  // docker inspect during the separately authorized WP4B-2 live run.
-  mandatoryCheck('identity: server listen port is 5432 (container-internal; host mapping 5437->5432 verified via docker inspect)',
+  // R1-01: this runner performs NO docker inspection and never claims to —
+  // verifying the host mapping 127.0.0.1:5437 -> container 5432 belongs to
+  // the separately authorized WP4B-2 live run.
+  mandatoryCheck('identity: server listen port is 5432 (container-internal listen port; host mapping 5437->5432 is NOT inspected by this runner)',
     String(identity.port) === '5432', `inet_server_port()=${identity.port}`);
   mandatoryCheck('identity: engine is PostgreSQL 16',
     /PostgreSQL 16\./.test(String(identity.version)), String(identity.version).split(',')[0]);
@@ -339,9 +459,20 @@ export async function insertIntegrityFixtures(client) {
     }
     await client.query('COMMIT');
   } catch (err) {
-    await client.query('ROLLBACK').catch(() => {
-      // A failed ROLLBACK must not mask the original error.
-    });
+    // R1-03: a failed ROLLBACK is preserved alongside the original error —
+    // never swallowed. Combined failures throw AggregateError([original,
+    // rollback]); a successful ROLLBACK rethrows the original unchanged.
+    let rollbackError;
+    let hasRollbackError = false;
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackErr) {
+      rollbackError = rollbackErr;
+      hasRollbackError = true;
+    }
+    if (hasRollbackError) {
+      throw new AggregateError([err, rollbackError], describeErrorTreeList([err, rollbackError]));
+    }
     throw err;
   }
 }
@@ -485,6 +616,8 @@ export async function integrityScenarioStage(client, evidence = null) {
         label: result.label,
         ok: result.ok,
         scenarioError: result.scenarioError,
+        observedViolation: result.observedViolation,
+        expectedViolation: result.expectedViolation,
         rollbackFailed: result.rollbackFailed,
         restoration: result.restoration,
         restorationError: result.restorationError,
@@ -507,6 +640,39 @@ function mandatoryPureResults(results, groupLabel) {
   if (failed.length > 0) {
     throw new MandatoryPreconditionError(`${groupLabel}: ${failed.length} failed check(s)`);
   }
+}
+
+/**
+ * R1-04: observed per-table row counts for the evidence record — the saved
+ * record never persists full application-row dumps.
+ */
+function rowCountByTable(captured) {
+  const out = {};
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const rows = captured?.[table];
+    out[table] = Array.isArray(rows) ? rows.length : 0;
+  }
+  return out;
+}
+
+/**
+ * R1-04: observed ownership summary for the evidence record — counts derived
+ * from the OBSERVED rows, never full row dumps and never reconstructed from
+ * expectations.
+ */
+function ownershipSummary(rows) {
+  const byHousehold = {};
+  let nullOwnership = 0;
+  for (const r of rows ?? []) {
+    const hh = r.household_id === null || r.household_id === undefined ? null : String(r.household_id);
+    if (hh === null) nullOwnership += 1;
+    else byHousehold[hh] = (byHousehold[hh] ?? 0) + 1;
+  }
+  return {
+    rowCount: Array.isArray(rows) ? rows.length : 0,
+    byHousehold,
+    nullOwnershipCount: nullOwnership,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -539,21 +705,29 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
     candidateResult = verifyIntegrityCandidate();
   } catch (err) {
     mandatoryCheck('static: WP4 candidate assembly verifies against pinned hashes',
-      false, describeThrown(err));
+      false, describeErrorTree(err));
   }
   mandatoryCheck('static: WP4 candidate assembly verifies against pinned hashes',
     candidateResult !== null && candidateResult.ok === true);
   record('staticCandidateVerification', {
     ok: candidateResult !== null && candidateResult.ok === true,
     checkCount: Array.isArray(candidateResult?.checks) ? candidateResult.checks.length : 0,
+    checks: Array.isArray(candidateResult?.checks) ? [...candidateResult.checks] : [],
+    candidateSource: candidateSourceIdentity(),
+    executionMode: integrityExecutionMode(),
   });
   mandatoryPureResults(validateScenarioUuids(), 'scenario uuid preconditions');
   mandatoryPureResults(checkFixtureIntegrity(seams.fixtures), 'fixture integrity preconditions');
 
   // --- Stage 2: target protection (configuration validation only) ----------
   stage('target-protection');
-  const targetProtectionOk = scenarioIntegrityTargetProtection();
-  record('targetProtection', { ok: targetProtectionOk });
+  const targetProtectionOk = seams.targetProtection();
+  record('targetProtection', { ok: !!targetProtectionOk, executionMode: integrityExecutionMode() });
+  // R1-01: a false/incomplete target-protection outcome GATES the run before
+  // any migration, fixture or scenario operation — the core never records a
+  // false targetProtectionOk and continues.
+  mandatoryCheck('target-protection: the target-protection scenario completed successfully',
+    targetProtectionOk === true);
 
   // --- Stage 3: baseline migration 0000 (staged prefix 1) ------------------
   stage('baseline-migration');
@@ -602,7 +776,8 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   });
   await integrityHistoryChecks(client, 3, 'after backfill');
   const ownershipRows = await integrityBackfillOwnershipChecks(client);
-  record('backfillOwnership', ownershipRows);
+  // R1-04: persist the observed ownership SUMMARY, never full row dumps.
+  record('backfillOwnership', ownershipSummary(ownershipRows));
   const afterBackfillRows = await captureOriginalRows(client);
   const backfillPreservation = compareCaptured(baselineRows, afterBackfillRows);
   for (const p of backfillPreservation) {
@@ -615,9 +790,10 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   stage('pre-integrity-baseline');
   await integrityPreIntegrityCatalogChecks(client);
   const preIntegrityRows = await captureAllRows(client);
+  // R1-04: persist observed per-table row counts, NEVER full row dumps.
   record('preIntegrityApplicationState', {
     tables: [...FIXTURE_INSERT_ORDER],
-    rows: preIntegrityRows,
+    rowCountByTable: rowCountByTable(preIntegrityRows),
   });
 
   // --- Stage 8: integrity migration 0003 (full approved assembly) ----------
@@ -646,9 +822,22 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
     id: r.id,
     ok: r.ok,
     scenarioError: r.scenarioError,
+    observedViolation: r.observedViolation,
+    expectedViolation: r.expectedViolation,
     rollbackFailed: r.rollbackFailed,
     restorationOk: r.restoration ? r.restoration.ok : null,
   })));
+  // R1-02: failed, incomplete or compromised scenario results are rejected
+  // BEFORE any further client use, repeatability or PASS. A compromised
+  // client is discarded here — no further SQL is issued on it.
+  const failedScenario = scenarioResults.find((r) => !r.ok || r.rollbackFailed);
+  if (scenarioResults.length !== SCENARIOS.length || failedScenario) {
+    throw new MandatoryPreconditionError(
+      failedScenario
+        ? `scenario stage stopped at scenario ${failedScenario.id}: no further client use, repeatability or PASS`
+        : `scenario stage incomplete: ${scenarioResults.length}/${SCENARIOS.length} scenarios executed`,
+    );
+  }
 
   // --- Stage 10: repeatability -------------------------------------------
   // The full-assembly migrator invocation is repeated; the complete
@@ -671,6 +860,11 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   const catalogAfterJson = JSON.stringify(catalogAfterRepeat);
   check('repeatability: complete catalog identical after the repeated invocation',
     catalogBeforeJson === catalogAfterJson);
+  // R1-04: explicit observed repeatability summary in the saved record.
+  record('repeatability', {
+    dataIdenticalByTable: Object.fromEntries(repeatability.map((p) => [p.table, p.ok])),
+    catalogIdentical: catalogBeforeJson === catalogAfterJson,
+  });
 }
 // ---------------------------------------------------------------------------
 // Fixture count verification (local; mirrors the WP2B runner's convention)
@@ -805,6 +999,8 @@ async function scenarioIntegrityAll() {
       runId: store.runId,
       command: 'integrity-all',
       scenario: 'isolated WP4 occurrence-integrity verification (WP4B-1B)',
+      // R1-04: the saved record explicitly distinguishes mock from live.
+      executionMode: integrityExecutionMode(),
       target,
       stagesPlanned: [...INTEGRITY_EVIDENCE_STAGES],
     });
@@ -842,52 +1038,89 @@ async function scenarioIntegrityAll() {
     // counts as success (isFailure predicate).
     return failed.length === 0;
   } catch (err) {
+    // Sanitized FAIL record; redaction is applied inside the store. The
+    // collected verification checks are preserved. R1-04: a failed FAIL
+    // finalization is NEVER silently swallowed — the combined failure
+    // propagates so the command fails closed.
+    let finalizeError;
+    let hasFinalizeError = false;
     if (store) {
-      // Sanitized FAIL record; redaction is applied inside the store. The
-      // collected verification checks are preserved. A failure to persist FAIL
-      // evidence must never mask the primary error.
       try {
         store.finalizeFail({
           target,
           errorName: err && err.name ? String(err.name) : typeof err,
-          reason: describeThrown(err),
+          reason: describeErrorTree(err),
           checks: getCheckResults(),
         });
-      } catch {
-        // Intentionally ignored — the primary failure is re-thrown below.
+      } catch (e2) {
+        finalizeError = e2;
+        hasFinalizeError = true;
       }
+    }
+    if (hasFinalizeError) {
+      throw new AggregateError([err, finalizeError], describeErrorTreeList([err, finalizeError]));
     }
     throw err;
   }
 }
 
 /**
+ * R1-01: exactly one supported explicit command is required. There is NO
+ * implicit default command — an absent, empty or unknown command (and any
+ * extra CLI argument) is rejected with usage and exit 2 BEFORE any config,
+ * evidence or pool access. Arbitrary input is never echoed.
+ */
+export const SUPPORTED_INTEGRITY_COMMANDS = Object.freeze(['target-protection', 'preflight', 'all']);
+
+function usageText() {
+  return [
+    'Usage: node run-integrity-verification.mjs <command>',
+    'Commands (exactly one is required):',
+    '  target-protection  offline rejection matrix (config validation only; no connections)',
+    '  preflight           read-only identity + empty-database checks (requires target configuration)',
+    '  all                 full WP4 occurrence-integrity verification (requires target configuration)',
+  ].join('\n');
+}
+
+/**
  * Real CLI command dispatch. Returns the process exit status:
  *   0 — success; 1 — failure (throw/reject, explicit false, or failed
- *   recorded checks); 2 — invalid command.
+ *   recorded checks); 2 — invalid/absent/extra command.
+ *
+ * R1-01: the command is validated FIRST; connected paths run the real static
+ * candidate verification and target validation BEFORE any evidence directory
+ * or pool is created. Per-run check results are cleared at the command
+ * boundary so a run can never inherit a previous run's record.
  */
-export async function executeIntegrityCommand(command = 'all') {
+export async function executeIntegrityCommand(command) {
+  // Validate the command before ANY config, evidence or pool access. The
+  // usage message is fixed text — arbitrary input is never echoed.
+  clearCheckResults();
+  if (typeof command !== 'string' || !SUPPORTED_INTEGRITY_COMMANDS.includes(command)) {
+    console.error(usageText());
+    return 2;
+  }
   let ok = true;
   try {
-    switch (command) {
-      case 'target-protection':
-        ok = !isFailure(scenarioIntegrityTargetProtection());
-        break;
-      case 'preflight':
+    if (command === 'target-protection') {
+      ok = !isFailure(scenarioIntegrityTargetProtection());
+    } else {
+      // Connected paths: the REAL static candidate verification and target
+      // validation run BEFORE any evidence directory or pool is created.
+      // Missing or incomplete required checks fail closed here.
+      verifyIntegrityCandidate();
+      requireIntegrityTargetUrl();
+      if (command === 'preflight') {
         await withIntegrityClient(async (client) => {
           await integrityIdentityChecks(client);
           await integrityEmptyDatabaseChecks(client);
         });
-        break;
-      case 'all':
+      } else {
         ok = await scenarioIntegrityAll();
-        break;
-      default:
-        console.error(`Unknown subcommand: ${command}`);
-        return 2;
+      }
     }
   } catch (err) {
-    console.error(`FAIL-CLOSE: ${describeThrown(err)}`);
+    console.error(`FAIL-CLOSE: ${describeErrorTree(err)}`);
     ok = false;
   }
   const failed = checkResults.filter((r) => !r.ok);
@@ -901,7 +1134,15 @@ export async function executeIntegrityCommand(command = 'all') {
 }
 
 async function main() {
-  const exitCode = await executeIntegrityCommand(process.argv[2] ?? 'all');
+  const argv = process.argv.slice(2);
+  // R1-01: exactly one supported explicit command; absent, empty, unknown
+  // commands and extra arguments are rejected with usage and exit 2 BEFORE
+  // any config, evidence or pool access.
+  if (argv.length !== 1 || !SUPPORTED_INTEGRITY_COMMANDS.includes(argv[0])) {
+    console.error(usageText());
+    process.exit(2);
+  }
+  const exitCode = await executeIntegrityCommand(argv[0]);
   if (exitCode !== 0) process.exit(exitCode);
 }
 
