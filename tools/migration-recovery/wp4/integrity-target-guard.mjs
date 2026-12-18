@@ -39,10 +39,16 @@
  * Canonical raw contract for the password component: non-empty, containing
  * no literal ':' or '@' and no non-ASCII characters (ambiguous
  * representations must be percent-encoded, e.g. %3A / %40), with every '%'
- * followed by exactly two hex digits. A validly encoded password is decoded
- * EXACTLY ONCE by integrityConnectionProperties() so pg receives precisely
- * the credential PostgreSQL expects; malformed encoding is rejected without
- * reproducing any credential content.
+ * followed by exactly two hex digits. WP4B-1A-R1-02: one shared internal
+ * parsing contract (decodeCredentialOnce) is used by BOTH public entry
+ * points - validateIntegrityTarget() and integrityConnectionProperties() -
+ * so they can never disagree: malformed percent-encoding and invalid-UTF-8
+ * percent-encoded sequences are rejected, decoded NUL characters are
+ * rejected (NUL_CREDENTIAL), and a validly encoded password is decoded
+ * EXACTLY ONCE so pg receives precisely the credential PostgreSQL expects.
+ * No credential content is reproduced in any error message, and the decoded
+ * credential only ever reaches integrityConnectionProperties()'s discrete
+ * connection-properties result - never a public sanitized interface.
  */
 
 export const EXPECTED_INTEGRITY_TARGET = Object.freeze({
@@ -70,12 +76,15 @@ function fail(reason, message) {
 
 /**
  * Validate the raw candidate connection URL against the authorized integrity
- * target. Returns a sanitized descriptor (never contains the password) or
- * throws IntegrityTargetValidationError. Error messages never embed the
+ * target. Returns ONLY approved nonsecret target identity properties
+ * (hostname, port, database, user) - WP4B-1A-R1-01: the result deliberately
+ * contains NO url field and no credential material of any form, so JSON
+ * serialization of the result is credential-safe. Throws
+ * IntegrityTargetValidationError otherwise; error messages never embed the
  * supplied input, so no credential material can leak through diagnostics.
  *
  * @param {unknown} candidate - candidate connection URL (typically from env)
- * @returns {{ url: string, hostname: string, port: string, database: string, user: string }}
+ * @returns {{ hostname: string, port: string, database: string, user: string }}
  */
 export function validateIntegrityTarget(candidate) {
   if (typeof candidate !== 'string' || candidate.trim() === '') {
@@ -200,7 +209,11 @@ export function validateIntegrityTarget(candidate) {
       );
     }
   }
-  assertValidPercentEncoding(rawPassword);
+  // WP4B-1A-R1-02: the single shared credential parsing contract. The
+  // decoded value is intentionally discarded here - validation only needs
+  // the acceptance decision, and the decoded credential must never reach a
+  // public sanitized interface.
+  decodeCredentialOnce(rawPassword);
 
   // Defense in depth: the parsed components must agree exactly with the raw
   // analysis. For the postgresql (non-special) scheme the parser preserves
@@ -230,7 +243,6 @@ export function validateIntegrityTarget(candidate) {
   }
 
   return {
-    url: candidate,
     hostname: parsed.hostname,
     port: parsed.port,
     database: parsed.pathname.replace(/^\//, ''),
@@ -257,6 +269,46 @@ function assertValidPercentEncoding(rawPassword) {
 }
 
 /**
+ * WP4B-1A-R1-02 - the SINGLE credential parsing and validation contract,
+ * shared by every public entry point (validateIntegrityTarget and
+ * integrityConnectionProperties) so acceptance/rejection can never disagree:
+ *
+ *   1. every '%' must be followed by exactly two hex digits;
+ *   2. the raw component must decode via exactly ONE decodeURIComponent
+ *      operation to valid UTF-8 (invalid-UTF-8 sequences such as %FF or
+ *      %C3%28 are rejected, never silently accepted);
+ *   3. the decoded credential must not contain a NUL character.
+ *
+ * There is no trimming, normalization or double-decoding. Legitimately
+ * encoded credentials decode exactly once (e.g. %2500 -> the literal text
+ * "%00" is preserved as intended). INTERNAL helper: the returned decoded
+ * credential must only be passed to integrityConnectionProperties()'s
+ * discrete connection-properties result - never through a public sanitized
+ * interface, error message or diagnostic.
+ */
+function decodeCredentialOnce(rawPassword) {
+  assertValidPercentEncoding(rawPassword);
+  let decoded;
+  try {
+    // Exactly ONE decode operation - the decoded form is what PostgreSQL
+    // expects. decodeURIComponent throws URIError on invalid UTF-8.
+    decoded = decodeURIComponent(rawPassword);
+  } catch {
+    throw new IntegrityTargetValidationError(
+      'MALFORMED_CREDENTIAL_ENCODING',
+      'Integrity target credentials contain malformed or invalid-UTF-8 percent-encoding; refusing to connect (no credential content is reproduced).',
+    );
+  }
+  if (decoded.includes('\u0000')) {
+    throw new IntegrityTargetValidationError(
+      'NUL_CREDENTIAL',
+      'Decoded integrity target credential contains a NUL character; refusing to connect (no credential content is reproduced).',
+    );
+  }
+  return decoded;
+}
+
+/**
  * Build EXPLICIT pg connection properties from the validated target.
  *
  * The future runner must pass these discrete properties (not a connection
@@ -277,17 +329,12 @@ export function integrityConnectionProperties(candidate) {
   const userinfo = afterScheme.slice(0, atIdx);
   const colonIdx = userinfo.indexOf(':');
   const rawPassword = userinfo.slice(colonIdx + 1);
-  let password;
-  try {
-    // Exactly ONE decode: the decoded form is what PostgreSQL expects.
-    password = decodeURIComponent(rawPassword);
-  } catch {
-    // Unreachable after the structural scan, but fail closed regardless.
-    throw new IntegrityTargetValidationError(
-      'MALFORMED_CREDENTIAL_ENCODING',
-      'Integrity target credentials contain malformed percent-encoding; refusing to connect (no credential content is reproduced).',
-    );
-  }
+  // WP4B-1A-R1-02: the SAME shared parsing contract as validateIntegrityTarget
+  // (malformed encoding, invalid UTF-8 and decoded NUL rejected identically);
+  // the credential is decoded EXACTLY ONCE and returned only as a discrete
+  // connection property for the future PostgreSQL client - never logged,
+  // persisted or exposed through any sanitized interface.
+  const password = decodeCredentialOnce(rawPassword);
   return {
     host: EXPECTED_INTEGRITY_TARGET.hostname,
     port: Number(EXPECTED_INTEGRITY_TARGET.port),

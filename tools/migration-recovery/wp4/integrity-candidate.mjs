@@ -439,6 +439,10 @@ function cleanupStagedRoot(root) {
  *     invoked)
  *   - an unsuccessful cleanup throws (STAGING_CLEANUP_FAILED); it can
  *     never silently yield a success result
+ *   - WP4B-1A-R1-03: a simultaneous consumer failure AND cleanup failure
+ *     surfaces as an AggregateError preserving BOTH (errors[0] = primary,
+ *     errors[1] = cleanup, including falsy primary values); a single
+ *     failure propagates unchanged
  *
  * The source assembly is fully verified (verifyIntegrityCandidate) BEFORE
  * any temporary directory is created, so a corrupted source fails closed
@@ -495,9 +499,17 @@ export async function withStagedMigrationPrefix(prefixLength, fn, options = {}) 
     cleanupFailed = true;
     cleanupError = err;
   }
-  // The caller's failure is the primary diagnostic; a cleanup failure only
-  // surfaces when the callback itself succeeded (an unsuccessful cleanup
-  // can never silently yield a success result).
+  // WP4B-1A-R1-03: preserve BOTH failures when they occur simultaneously
+  // (AggregateError, errors[0] = primary, errors[1] = cleanup). Falsy
+  // primary values (null/undefined/false/0/'') are preserved exactly as
+  // array elements; a combined failure can never yield success. A single
+  // failure propagates unchanged.
+  if (primaryFailed && cleanupFailed) {
+    throw new AggregateError(
+      [primaryError, cleanupError],
+      'Staged migration consumer failure occurred simultaneously with owned-temporary-directory cleanup failure; both failures are preserved (errors[0] = primary consumer failure, errors[1] = cleanup failure).',
+    );
+  }
   if (primaryFailed) throw primaryError;
   if (cleanupFailed) throw cleanupError;
   return result;

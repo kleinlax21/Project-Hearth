@@ -1,6 +1,6 @@
 # WP4B-1A Preflight Notes
 
-Status: WP4B-1A COMPLETE (static/mock-only verification). No database was
+Status: WP4B-1A-R1 COMPLETE (static/mock-only verification). WP4B-1A completed its initial implementation and independent Codex review (verdict: CORRECTION REQUIRED); the three findings (WP4B-1A-R1-01/-02/-03) were corrected in this revision (see "Independent review corrections" below). Phase boundaries (corrected): WP4B-1A = static target guard, candidate verification and staging; WP4B-1A-R1 = bounded independent-review corrections; WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. WP4B-1B and WP4B-2 have NOT been started. No database was
 probed, bound, or connected in this work package. Port 5437 is a PROPOSED
 future allocation; nothing is reserved or listening because of it.
 
@@ -16,7 +16,15 @@ future allocation; nothing is reserved or listening because of it.
   UNSUPPORTED_PROTOCOL, INVALID_URL, AMBIGUOUS_AUTHORITY, MISSING_PASSWORD,
   UNEXPECTED_PORT, NON_LOOPBACK_HOST, UNEXPECTED_DATABASE, OVERRIDE_PARAMS,
   UNEXPECTED_USER, NONCANONICAL_CREDENTIAL, MALFORMED_CREDENTIAL_ENCODING,
-  NONCANONICAL_INPUT. Error messages never reproduce the supplied input.
+  NUL_CREDENTIAL (added in WP4B-1A-R1-02), NONCANONICAL_INPUT. Error
+  messages never reproduce the supplied input. WP4B-1A-R1-01: the public
+  validation result contains ONLY { hostname, port, database, user } - the
+  credential-bearing url field was removed, so JSON serialization of the
+  result is credential-safe. WP4B-1A-R1-02: both public entry points share
+  one internal parsing contract (decodeCredentialOnce): malformed
+  percent-encoding and invalid-UTF-8 sequences are rejected, decoded NUL
+  characters are rejected, decoding happens exactly once with no trimming,
+  normalization or double-decode.
 - `wp4/integrity-candidate.mjs` - verifyIntegrityCandidate() checks the
   approved four-file assembly against INDEPENDENTLY PINNED SHA-256 values
   (4 SQL + 4 snapshots), the exact journal structure (version "7",
@@ -46,6 +54,31 @@ future allocation; nothing is reserved or listening because of it.
   === journal `when`; hash === SHA-256 of the SQL file bytes.
 - Snapshot chain: 0000.prevId = '00000000-0000-0000-0000-000000000000'
   (string, not null); 000N.prevId = id of 000(N-1); all ids unique.
+
+## Independent review corrections (WP4B-1A-R1, 2026-12-18)
+
+Independent Codex review verdict on WP4B-1A: CORRECTION REQUIRED. All three
+findings were reproduced at baseline (synthetic credentials only) before
+correction and verified corrected afterwards:
+
+- **WP4B-1A-R1-01 (credential exposure, HIGH):** `validateIntegrityTarget()`
+  returned `url: candidate` (password-bearing). The `url` field is removed;
+  the public result is now only { hostname, port, database, user }.
+- **WP4B-1A-R1-02 (inconsistent credential validation, MEDIUM):**
+  `validateIntegrityTarget` accepted `%FF` / `%C3%28` / `%00` while
+  `integrityConnectionProperties` rejected the first two. Both entry points
+  now share `decodeCredentialOnce()`: invalid-UTF-8 percent sequences are
+  rejected (MALFORMED_CREDENTIAL_ENCODING), decoded NUL characters are
+  rejected (NUL_CREDENTIAL), decoding happens exactly once, and the
+  `%2500` -> literal `%00` decode-once control is preserved.
+- **WP4B-1A-R1-03 (combined failure preservation, MEDIUM):**
+  `withStagedMigrationPrefix()` discarded the cleanup error whenever the
+  consumer also failed. Both failures are now preserved as
+  `AggregateError([primary, cleanup])`; single failures propagate unchanged;
+  falsy primary values (null/undefined/false/0/'') are preserved exactly.
+
+New regression tests: 19 (suite total 302). The recovery suites remain
+static/mock-only; no database is contacted by any test in this revision.
 
 ## Deferred decisions for WP4B-1B / WP4B-2
 

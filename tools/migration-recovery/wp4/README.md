@@ -66,4 +66,4 @@ Preparation for the future WP4B-2 live occurrence-integrity verification. No dat
 - `../tests/wp4-integrity-preflight.test.mjs` — 92 focused regression tests; recovery suite 283/283, WP4 integrity 5/5, exit 0 both.
 - `PREFLIGHT-NOTES.md` — pinned empirical values and deferred WP4B-1B/WP4B-2 decisions.
 
-WP4B-1A is static/mock-only and NOT independently approved. WP4B-1B (live target preparation) and WP4B-2 (live occurrence-integrity verification) require separate authorization and were NOT started.
+WP4B-1A is static/mock-only and NOT independently approved. Phase boundaries: WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. Neither has been started.

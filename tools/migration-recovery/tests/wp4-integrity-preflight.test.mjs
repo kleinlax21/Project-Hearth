@@ -570,6 +570,236 @@ test('staging: default source and default tmpRoot work end to end', async () => 
 });
 
 // ---------------------------------------------------------------------------
+// WP4B-1A-R1-01 - credential-safe public validation result
+// ---------------------------------------------------------------------------
+
+test('R1-01: validation result contains no url field and no credential material under serialization', () => {
+  // Distinctive synthetic credential with percent-encodable characters:
+  // the RAW form ('synth-r1-%41%42') and the DECODED form ('synth-r1-AB')
+  // must both be absent from every public sanitized surface.
+  const secretRaw = 'synth-r1-%41%42';
+  const secretDecoded = 'synth-r1-AB';
+  const url = canonicalUrl({ password: secretRaw });
+  const d = validateIntegrityTarget(url);
+  assert.deepEqual(Object.keys(d).sort(), ['database', 'hostname', 'port', 'user']);
+  assert.ok(!('url' in d), 'validation result must not expose the credential-bearing URL');
+  const serialized = JSON.stringify(d);
+  assert.ok(!serialized.includes(secretRaw), 'encoded credential must not appear in the serialized result');
+  assert.ok(!serialized.includes(secretDecoded), 'decoded credential must not appear in the serialized result');
+  assert.ok(!serialized.includes('synth-r1'), 'no credential fragment may appear in the serialized result');
+});
+
+test('R1-01: connection properties retain the correct decoded credential for the future database client', () => {
+  const props = integrityConnectionProperties(canonicalUrl({ password: 'synth-r1-%41%42-pw' }));
+  // Exactly ONE decode: the decoded form is the discrete credential pg receives.
+  assert.equal(props.password, 'synth-r1-AB-pw');
+  assert.equal(props.host, '127.0.0.1');
+  assert.equal(props.port, 5437);
+  assert.equal(props.user, 'hearth_integrity_test');
+  assert.equal(props.database, 'hearth_migration_integrity_test');
+});
+
+test('R1-01: no credential leakage through any public sanitized surface', () => {
+  const secretRaw = 'r1-secret%2Dtoken%2D9a7b';
+  const secretDecoded = 'r1-secret-token-9a7b';
+  const surfaces = [];
+  const recordSurfaces = (candidate) => {
+    try {
+      const d = validateIntegrityTarget(candidate);
+      surfaces.push(JSON.stringify(d));
+    } catch (err) {
+      assert.ok(err instanceof IntegrityTargetValidationError);
+      surfaces.push(String(err.message));
+      surfaces.push(JSON.stringify({ name: err.name, reason: err.reason, message: err.message }));
+      surfaces.push(String(err.stack));
+    }
+    surfaces.push(describeIntegrityTarget(candidate));
+  };
+  // Rejected and accepted forms carrying distinctive synthetic credentials.
+  recordSurfaces(canonicalUrl({ password: secretRaw }));
+  recordSurfaces(canonicalUrl({ password: 'p%zz' + secretRaw }));
+  recordSurfaces(canonicalUrl({ password: '%00' + secretDecoded }));
+  recordSurfaces(canonicalUrl({ user: 'wrong-' + secretDecoded, password: secretRaw }));
+  for (const surface of surfaces) {
+    assert.ok(!surface.includes(secretRaw), `encoded credential leaked: ${surface.slice(0, 80)}`);
+    assert.ok(!surface.includes(secretDecoded), `decoded credential leaked: ${surface.slice(0, 80)}`);
+    assert.ok(!surface.includes('9a7b'), `credential fragment leaked: ${surface.slice(0, 80)}`);
+  }
+});
+// ---------------------------------------------------------------------------
+// WP4B-1A-R1-02 - one consistent credential parsing contract
+// ---------------------------------------------------------------------------
+//
+// Both public entry points must agree on acceptance/rejection for every
+// credential form: malformed percent-encoding and invalid-UTF-8 sequences
+// are rejected, decoded NUL characters are rejected, decoding happens
+// exactly once, and legitimately encoded credentials are preserved.
+
+const CREDENTIAL_CONTRACT_CASES = [
+  // [label, raw password component, expectation]
+  ['invalid-utf8-%FF', '%FF', 'reject:MALFORMED_CREDENTIAL_ENCODING'],
+  ['invalid-utf8-%C3%28', '%C3%28', 'reject:MALFORMED_CREDENTIAL_ENCODING'],
+  ['decoded-NUL-only', '%00', 'reject:NUL_CREDENTIAL'],
+  ['decoded-NUL-embedded', 'p%41%00ss', 'reject:NUL_CREDENTIAL'],
+  ['decoded-NUL-trailing', 'pw%00', 'reject:NUL_CREDENTIAL'],
+  ['decoded-NUL-between-percent-escapes', '%25%00%25', 'reject:NUL_CREDENTIAL'],
+  // Valid decode-once controls that MUST be accepted.
+  ['decode-once-%2500-preserves-literal-text', '%2500', 'accept:%00'],
+  ['decode-once-%25%34%31', '%25%34%31', 'accept:%41'],
+  ['valid-utf8-multibyte', 'p%C3%A4%40ss', 'accept:p\u00e4@ss'],
+  ['plain-ascii-control', SYNTH_PW, `accept:${SYNTH_PW}`],
+];
+
+for (const [label, rawPw, expectation] of CREDENTIAL_CONTRACT_CASES) {
+  test(`R1-02: credential contract agrees across entry points (${label})`, () => {
+    const url = canonicalUrl({ password: rawPw });
+    let validateOutcome;
+    try {
+      validateIntegrityTarget(url);
+      validateOutcome = 'accept';
+    } catch (err) {
+      assert.ok(err instanceof IntegrityTargetValidationError);
+      validateOutcome = `reject:${err.reason}`;
+    }
+    let propsOutcome;
+    try {
+      const props = integrityConnectionProperties(url);
+      propsOutcome = `accept:${props.password}`;
+    } catch (err) {
+      assert.ok(err instanceof IntegrityTargetValidationError);
+      propsOutcome = `reject:${err.reason}`;
+    }
+    // The two public entry points must AGREE on acceptance or rejection.
+    if (expectation.startsWith('reject:')) {
+      assert.equal(validateOutcome, expectation, `${label}: validateIntegrityTarget`);
+      assert.equal(propsOutcome, expectation, `${label}: integrityConnectionProperties`);
+      assert.equal(describeIntegrityTarget(url), `<invalid integrity target: ${expectation.slice('reject:'.length)}>`);
+    } else {
+      const expectedDecoded = expectation.slice('accept:'.length);
+      assert.equal(validateOutcome, 'accept', `${label}: validateIntegrityTarget`);
+      assert.equal(propsOutcome, `accept:${expectedDecoded}`, `${label}: integrityConnectionProperties`);
+    }
+  });
+}
+// ---------------------------------------------------------------------------
+// WP4B-1A-R1-03 - combined failure preservation (fault injection)
+// ---------------------------------------------------------------------------
+//
+// Minimal testing seam: node --test runs each test file in its own process
+// and top-level tests within a file run sequentially, so temporarily
+// replacing the built-in fs module object's methods and restoring them in
+// `finally` cannot affect other concurrently running tests or files. The
+// injections below replace ONLY fs.rmSync (cleanup failure) and
+// fs.writeFileSync (staging failure); no general-purpose filesystem
+// abstraction is introduced and no caller-owned or unrelated directory is
+// ever removed.
+
+test('R1-03 A: successful operation and successful cleanup resolve and clean up', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const result = await withStagedMigrationPrefix(1, async () => 'ok', { tmpRoot });
+  assert.equal(result, 'ok');
+  assert.equal(fs.readdirSync(tmpRoot).length, 0);
+});
+
+test('R1-03 B: failed operation and successful cleanup propagate the primary error unchanged', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const sentinel = new Error('primary-only-failure');
+  const r = await captureRejection(withStagedMigrationPrefix(1, async () => { throw sentinel; }, { tmpRoot }));
+  assert.equal(r.resolved, false);
+  assert.equal(r.err, sentinel);
+  assert.ok(!(r.err instanceof AggregateError), 'a single failure must not be wrapped');
+  assert.equal(fs.readdirSync(tmpRoot).length, 0);
+});
+
+test('R1-03 C: successful operation and failed cleanup surface the cleanup error, never success', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const cleanupSentinel = new Error('cleanup-only-failure');
+  const origRm = fs.rmSync;
+  fs.rmSync = () => { throw cleanupSentinel; };
+  try {
+    const r = await captureRejection(withStagedMigrationPrefix(1, async () => 'ok', { tmpRoot }));
+    assert.equal(r.resolved, false, 'a failed cleanup can never yield success');
+    assert.equal(r.err, cleanupSentinel);
+    assert.ok(!(r.err instanceof AggregateError), 'a single failure must not be wrapped');
+  } finally {
+    fs.rmSync = origRm;
+  }
+  // The owned staging root remains on disk (cleanup failed); remove it safely.
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  assert.equal(fs.existsSync(tmpRoot), false);
+});
+test('R1-03 D: failed operation and failed cleanup surface an AggregateError preserving both', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const adjacent = path.join(tmpRoot, 'keep-me');
+  fs.mkdirSync(adjacent);
+  fs.writeFileSync(path.join(adjacent, 'sentinel.txt'), 'do-not-remove');
+  const primary = new Error('primary-and-cleanup-failure');
+  const cleanupErr = new Error('cleanup-and-primary-failure');
+  const origRm = fs.rmSync;
+  fs.rmSync = () => { throw cleanupErr; };
+  try {
+    const r = await captureRejection(withStagedMigrationPrefix(1, async () => { throw primary; }, { tmpRoot }));
+    assert.equal(r.resolved, false, 'a combined failure can never yield success');
+    assert.ok(r.err instanceof AggregateError);
+    assert.equal(r.err.errors.length, 2);
+    assert.equal(r.err.errors[0], primary, 'errors[0] is the primary failure');
+    assert.equal(r.err.errors[1], cleanupErr, 'errors[1] is the cleanup failure');
+  } finally {
+    fs.rmSync = origRm;
+  }
+  // Exclusive ownership: the injected cleanup failure never removed the
+  // caller-owned adjacent directory; the owned staging root is disposable.
+  assert.equal(fs.readFileSync(path.join(adjacent, 'sentinel.txt'), 'utf8'), 'do-not-remove');
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  assert.equal(fs.existsSync(tmpRoot), false);
+});
+
+test('R1-03 E: falsy primary rejections combined with cleanup failure preserve the exact falsy value', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const cleanupErr = new Error('cleanup-with-falsy-primary');
+  const origRm = fs.rmSync;
+  fs.rmSync = () => { throw cleanupErr; };
+  try {
+    for (const falsy of [null, undefined, false, 0, '']) {
+      const r = await captureRejection(withStagedMigrationPrefix(1, async () => { throw falsy; }, { tmpRoot }));
+      assert.equal(r.resolved, false, `falsy ${String(falsy)} never resolves`);
+      assert.ok(r.err instanceof AggregateError);
+      assert.equal(r.err.errors.length, 2);
+      assert.strictEqual(r.err.errors[0], falsy, 'falsy primary value preserved exactly');
+      assert.strictEqual(r.err.errors[1], cleanupErr);
+    }
+  } finally {
+    fs.rmSync = origRm;
+  }
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  assert.equal(fs.existsSync(tmpRoot), false);
+});
+
+test('R1-03 F: staging failure combined with cleanup failure preserves both failures', async (t) => {
+  const tmpRoot = makeTmpRoot(t);
+  const stagingErr = new Error('staging-failure');
+  const cleanupErr = new Error('cleanup-failure');
+  const origRm = fs.rmSync;
+  const origWrite = fs.writeFileSync;
+  let writeCalls = 0;
+  fs.writeFileSync = () => { writeCalls += 1; throw stagingErr; };
+  fs.rmSync = () => { throw cleanupErr; };
+  try {
+    const r = await captureRejection(withStagedMigrationPrefix(1, async () => 'never-invoked', { tmpRoot }));
+    assert.equal(r.resolved, false, 'a combined failure can never yield success');
+    assert.ok(r.err instanceof AggregateError);
+    assert.equal(r.err.errors.length, 2);
+    assert.equal(r.err.errors[0], stagingErr, 'errors[0] is the staging failure');
+    assert.equal(r.err.errors[1], cleanupErr, 'errors[1] is the cleanup failure');
+    assert.ok(writeCalls >= 1, 'the staged journal write was actually attempted');
+  } finally {
+    fs.writeFileSync = origWrite;
+    fs.rmSync = origRm;
+  }
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  assert.equal(fs.existsSync(tmpRoot), false);
+});
+// ---------------------------------------------------------------------------
 // Preservation of approved artifacts
 // ---------------------------------------------------------------------------
 

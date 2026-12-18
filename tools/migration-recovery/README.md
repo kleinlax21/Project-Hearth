@@ -925,4 +925,4 @@ Preparation for the future WP4B-2 live occurrence-integrity verification. No dat
 - `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**.
 - Approved migration artifacts unchanged (pinned hashes re-verified by the new preservation test). No live database contacted, no Docker commands, no dependency changes.
 
-WP4B-1A is NOT independently approved; this record documents self-verification only. WP4B-1B (live target preparation) and WP4B-2 (live occurrence-integrity verification) require separate authorization and were NOT started.
+WP4B-1A is NOT independently approved; this record documents self-verification only. Phase boundaries: WP4B-1B = verification runner, scenario implementation, catalog comparisons, evidence handling and mocked regression tests ONLY; WP4B-2 = separately authorized live PostgreSQL verification. Neither has been started.
