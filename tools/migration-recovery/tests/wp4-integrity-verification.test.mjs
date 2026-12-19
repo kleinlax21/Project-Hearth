@@ -3131,3 +3131,57 @@ test('R2 correction fault injection: FK conindid null/zero/dangling/composite-wr
   });
   assert.equal(healthyExit, 0, 'the healthy control run must exit 0');
 });
+// Exercise stored data after the mock applies a query, before the runner reads it.
+for (const [name, history, checkpoint, trigger, mutate] of [
+  ['changed fixture', 1, 'fixture state: products',
+    (rows) => rows.products?.length, (rows) => { rows.products[0].name = 'CORRUPT'; }],
+  ['wrong additive default', 2, 'additive transition: stock_balances',
+    () => true, (rows) => { rows.stock_balances[0].threshold = 999; }],
+  ['premature ownership', 2, 'additive transition: task_occurrences',
+    () => true, (rows) => {
+      const o = rows.task_occurrences[0];
+      o.household_id = rows.recurring_tasks.find((t) => t.id === o.task_id).household_id;
+    }],
+  ['backfill changed interval', 3, 'backfill transition: recurring_tasks',
+    () => true, (rows) => { rows.recurring_tasks[0].interval_days = 888; }],
+  ['task cascade changed product', 4, 'scenario I:',
+    (_, sql) => sql.startsWith('delete from recurring_tasks'),
+    (rows) => { rows.products[0].name = 'CORRUPT'; }],
+  ['household cascade changed product', 4, 'scenario J:',
+    (_, sql) => sql.startsWith('delete from households'),
+    (rows) => { rows.products[0].name = 'CORRUPT'; }],
+]) {
+  test('R2 stored data: ' + name, async () => {
+    process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+    const { pool, mock: { client, state } } = integrityHarness();
+    const evidenceDir = makeTempEvidence('wp4-r2-data-');
+    configureSeams({ poolFactory: () => pool, evidenceDir });
+    const query = client.query.bind(client);
+    let injected = false;
+    client.query = async (...args) => {
+      const result = await query(...args);
+      const sql = String(args[0]?.text ?? args[0]).trim().toLowerCase();
+      if (!injected && state.history.length === history && trigger(state.rows, sql)) {
+        mutate(state.rows);
+        injected = true;
+      }
+      return result;
+    };
+    const code = await captureConsole().run(() => executeIntegrityCommand('all'));
+    assert.equal(injected, true);
+    assert.equal(code, 1);
+    assert.ok(failedChecks()[0]?.label.startsWith(checkpoint));
+    assert.equal(state.history.length, history);
+    const doc = readEvidence(evidenceDir);
+    assert.equal(doc.status, 'FAIL');
+    assert.equal(doc.sections.repeatability, undefined);
+    if (history === 4) {
+      const last = doc.sections.scenarioSummary.at(-1);
+      assert.equal(last.id, checkpoint.split(' ')[1][0]);
+      assert.equal(last.ok, false);
+      assert.equal(last.restorationOk, true);
+    } else {
+      assert.equal(doc.sections.scenarioA, undefined);
+    }
+  });
+}
