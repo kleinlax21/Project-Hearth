@@ -64,6 +64,9 @@ import {
   EXPECTED_BASELINE_FOREIGN_KEYS,
   EXPECTED_STAGE0001_FOREIGN_KEYS,
   EXPECTED_BASELINE_COLUMN_METADATA,
+  checkIndexLinkage,
+  CONSTRAINTS_SQL,
+  INDEXES_SQL,
 } from '../wp4/integrity-catalog.mjs';
 import {
   APPROVED_SQL_HASHES,
@@ -181,9 +184,11 @@ function actionCode(rule) {
 // Server-generated OIDs are never pinned in production; the mock emulates a
 // coherent PostgreSQL 16 catalog where every PRIMARY KEY / UNIQUE constraint's
 // conindid resolves to its own backing index's index_oid in the same capture,
-// and every FOREIGN KEY reports conindid 0 (foreign keys have no supporting
-// index). The bases mirror the literal offsets indexRows already used, so the
-// two producers can never drift apart.
+// and every FOREIGN KEY's conindid identifies the backing index of the
+// REFERENCED key (PostgreSQL 16 pg_constraint.conindid: an FK creates no
+// child index of its own — the field points at the referenced PK/UQ's
+// supporting index, never a zero/null value). The bases mirror the literal
+// offsets indexRows already used, so the two producers can never drift apart.
 const MOCK_EXPLICIT_INDEX_OID_BASE = 16400;
 const MOCK_PKEY_INDEX_OID_BASE = 16500;
 function mockExplicitIndexOid(indexName) {
@@ -212,10 +217,18 @@ function constraintRows(state) {
     target_columns: [...e.targetColumns],
     confdeltype: actionCode(e.deleteRule),
     confupdtype: actionCode(e.updateRule),
-    // R2-01: PostgreSQL reports conindid 0 for foreign keys (no supporting
-    // index). The mock emulates that exact shape so the linkage check is
-    // exercised, not bypassed.
-    conindid: '0',
+    // R2 correction (Codex review of c7992a3): PostgreSQL 16
+    // pg_constraint.conindid for an 'f' row identifies the backing index of
+    // the REFERENCED key — single-column references to id resolve to the
+    // target's <table>_pkey index; the occurrence composite FK resolves to
+    // the recurring_tasks_id_household_uq backing index. An FK creates no
+    // child index of its own; that has no bearing on conindid. The mock
+    // emulates that coherent catalog so the corrected linkage check is
+    // exercised, not bypassed. Zero/null FK conindid is REJECTED by the
+    // production verifier (no fallback).
+    conindid: e.targetColumns.length === 1 && e.targetColumns[0] === 'id'
+      ? mockPkeyIndexOid(`${e.targetTable}_pkey`)
+      : mockExplicitIndexOid('recurring_tasks_id_household_uq'),
   }));
   // R2-01: the capture now includes the nine contype 'p' rows
   // (confrelid = 0 -> NULL referenced relation). The mock emulates the real
@@ -2854,4 +2867,267 @@ test('R2-03 fault injection: same-count cascade corruption fails scenario I (exi
   const joined = cap.lines.join('\n');
   assert.ok(/scenario I/i.test(joined), 'scenario I must report the corruption');
   assertNoSecret(joined);
+});
+// ---------------------------------------------------------------------------
+// R2 correction (Codex review of c7992a3): PostgreSQL 16 pg_constraint
+// .conindid semantics for FOREIGN KEY rows.
+//
+// The pre-fix verifier required every FK row to report conindid 0/null and
+// REJECTED every nonzero value — the inverse of actual PostgreSQL 16
+// semantics, where an FK's conindid identifies the backing index of the
+// REFERENCED key (an FK creates no child index of its own; the field points
+// at the referenced PK/UQ constraint's supporting index). The corrected
+// verifier requires each FK's NON-ZERO conindid to resolve, in the same
+// capture, to the expected referenced PK/UQ backing index BY OID, validating
+// target relation, approved ordered target columns and the validated
+// referenced constraint. The mock emulates that coherent catalog.
+//
+// The unit fixtures below use LOCAL synthetic OIDs ('71001'...), deliberately
+// different from the mock's OID scheme — proving the verifier matches conindid
+// against the index_oid values captured in the SAME capture and never against
+// pinned OID literals.
+// ---------------------------------------------------------------------------
+
+function fkLinkageFixture() {
+  const OID_HH_PKEY = '71001'; // households_pkey backing index
+  const OID_RT_PKEY = '71002'; // recurring_tasks_pkey backing index
+  const OID_RT_UQ = '71003';   // recurring_tasks_id_household_uq backing index
+  const constraints = [
+    // Single-column FK -> households(id).
+    { conname: 'occurrences_household_fk', contype: 'f', convalidated: true,
+      source_table: 'task_occurrences', target_table: 'households',
+      source_columns: ['household_id'], target_columns: ['id'],
+      confdeltype: 'a', confupdtype: 'a', conindid: OID_HH_PKEY },
+    // Composite FK -> recurring_tasks(id, household_id): the referenced key is
+    // the 0003 UNIQUE constraint recurring_tasks_id_household_uq.
+    { conname: 'occurrences_task_household_fk', contype: 'f', convalidated: true,
+      source_table: 'task_occurrences', target_table: 'recurring_tasks',
+      source_columns: ['task_id', 'household_id'], target_columns: ['id', 'household_id'],
+      confdeltype: 'a', confupdtype: 'a', conindid: OID_RT_UQ },
+    // PK constraints (confrelid = 0 -> NULL target via the LEFT JOIN).
+    { conname: 'households_pkey', contype: 'p', convalidated: true,
+      source_table: 'households', target_table: null,
+      source_columns: ['id'], target_columns: null,
+      confdeltype: null, confupdtype: null, conindid: OID_HH_PKEY },
+    { conname: 'recurring_tasks_pkey', contype: 'p', convalidated: true,
+      source_table: 'recurring_tasks', target_table: null,
+      source_columns: ['id'], target_columns: null,
+      confdeltype: null, confupdtype: null, conindid: OID_RT_PKEY },
+    // The 0003 unique constraint.
+    { conname: 'recurring_tasks_id_household_uq', contype: 'u', convalidated: true,
+      source_table: 'recurring_tasks', target_table: null,
+      source_columns: ['id', 'household_id'], target_columns: null,
+      confdeltype: 'a', confupdtype: 'a', conindid: OID_RT_UQ },
+  ];
+  const indexes = [
+    { index_name: 'households_pkey', table_name: 'households', index_oid: OID_HH_PKEY,
+      indisunique: true, indisvalid: true, indisready: true,
+      index_columns: ['id'], indnkeyatts: 1 },
+    { index_name: 'recurring_tasks_pkey', table_name: 'recurring_tasks', index_oid: OID_RT_PKEY,
+      indisunique: true, indisvalid: true, indisready: true,
+      index_columns: ['id'], indnkeyatts: 1 },
+    { index_name: 'recurring_tasks_id_household_uq', table_name: 'recurring_tasks', index_oid: OID_RT_UQ,
+      indisunique: true, indisvalid: true, indisready: true,
+      index_columns: ['id', 'household_id'], indnkeyatts: 2 },
+  ];
+  const expectations = {
+    foreignKeys: [
+      { conname: 'occurrences_household_fk', targetTable: 'households', targetColumns: ['id'] },
+      { conname: 'occurrences_task_household_fk', targetTable: 'recurring_tasks', targetColumns: ['id', 'household_id'] },
+    ],
+    uniqueConstraints: [
+      { conname: 'recurring_tasks_id_household_uq', sourceTable: 'recurring_tasks', sourceColumns: ['id', 'household_id'] },
+    ],
+    primaryKeys: [
+      { conname: 'households_pkey', sourceTable: 'households', sourceColumns: ['id'] },
+      { conname: 'recurring_tasks_pkey', sourceTable: 'recurring_tasks', sourceColumns: ['id'] },
+    ],
+  };
+  return { constraints, indexes, expectations, OID_HH_PKEY, OID_RT_PKEY, OID_RT_UQ };
+}
+test('FK conindid regression: null, zero, dangling and wrong-index FK conindids are rejected; the correct target is accepted', () => {
+  // (a) Healthy baseline: every FK conindid resolves to its referenced key's
+  // backing index within the same capture — both linkage checks pass.
+  const base = fkLinkageFixture();
+  const healthy = checkIndexLinkage(base.constraints, base.indexes, base.expectations);
+  assert.ok(healthy.length > 0);
+  for (const r of healthy) {
+    assert.equal(r.ok, true, `healthy fixture must pass (${r.label}): ${r.detail}`);
+  }
+
+  const variants = [
+    {
+      name: 'null FK conindid',
+      mutate: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: null } : r)),
+      expect: /zero\/null is rejected|missing conindid/,
+    },
+    {
+      name: 'zero FK conindid',
+      mutate: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: '0' } : r)),
+      expect: /zero\/null is rejected|conindid 0/,
+    },
+    {
+      name: 'dangling FK conindid',
+      mutate: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: '9999999' } : r)),
+      expect: /does not resolve to an index within the same capture/,
+    },
+    {
+      name: 'composite FK conindid -> recurring_tasks_pkey (wrong existing index)',
+      mutate: (rows) => rows.map((r) => (r.conname === 'occurrences_task_household_fk' ? { ...r, conindid: '71002' } : r)),
+      expect: /backing index key columns/,
+    },
+    {
+      name: 'single-column FK conindid -> two-column UQ index (wrong key arity)',
+      mutate: (rows) => rows.map((r) => (r.conname === 'occurrences_household_fk' ? { ...r, conindid: '71003' } : r)),
+      expect: /backing index key columns/,
+    },
+    {
+      name: 'FK conindid -> index on the wrong table',
+      mutate: (rows) => rows.map((r) => (r.conname === 'occurrences_household_fk' ? { ...r, conindid: '71002' } : r)),
+      expect: /backing index is on table/,
+    },
+  ];
+  for (const v of variants) {
+    const f = fkLinkageFixture();
+    const results = checkIndexLinkage(v.mutate(f.constraints), f.indexes, f.expectations);
+    const fkCheck = results.find((r) => /foreign key conindid linkage/.test(r.label));
+    assert.ok(fkCheck, `variant "${v.name}": the FK linkage check must be recorded`);
+    assert.equal(fkCheck.ok, false, `variant "${v.name}" must be rejected`);
+    assert.match(fkCheck.detail, v.expect, `variant "${v.name}": diagnostic must explain the rejection`);
+  }
+});
+
+test('PK backing-index fidelity: households_pkey indisunique=false and indisready=false are independently rejected', () => {
+  // The negative PK tests are retained (the wrong-conindid-on-a-PK-row full-run
+  // fault injection above); these flip the backing index's uniqueness / readiness
+  // flags INDEPENDENTLY and prove the PK/UQ linkage check rejects each.
+  const variants = [
+    { name: 'indisunique=false', field: 'indisunique', expect: /backing index is not unique/ },
+    { name: 'indisready=false', field: 'indisready', expect: /backing index not ready/ },
+  ];
+  for (const v of variants) {
+    const f = fkLinkageFixture();
+    const indexes = f.indexes.map((r) =>
+      r.index_name === 'households_pkey' ? { ...r, [v.field]: false } : r,
+    );
+    const results = checkIndexLinkage(f.constraints, indexes, f.expectations);
+    const pkCheck = results.find((r) => /unique constraint \(PK\/UQ\) conindid/.test(r.label));
+    assert.ok(pkCheck, `variant "${v.name}": the PK/UQ linkage check must be recorded`);
+    assert.equal(pkCheck.ok, false, `variant "${v.name}" must be rejected`);
+    assert.match(pkCheck.detail, v.expect, `variant "${v.name}": diagnostic must explain the rejection`);
+  }
+});
+test('installed pg type parsers: OID 1003 (name[]) passes through as a raw string while OID 1009 (text[]) parses to a real array', async () => {
+  // The R2-01 ::text[] casts in CONSTRAINTS_SQL/INDEXES_SQL exist precisely
+  // because the installed driver's result shape depends on the catalog type:
+  // OID 1003 (name[]) has no registered parser and passes through as the raw
+  // PostgreSQL array literal string, while OID 1009 (text[]) parses into a
+  // real JS array. This probe pins that driver behaviour so the explicit casts
+  // remain necessary and correctly shaped.
+  const pg = (await import('pg')).default;
+  assert.equal(typeof pg.types.getTypeParser, 'function');
+  const parseNameArray = pg.types.getTypeParser(1003);
+  const parseTextArray = pg.types.getTypeParser(1009);
+  assert.equal(typeof parseNameArray, 'function');
+  assert.equal(typeof parseTextArray, 'function');
+  const nameResult = parseNameArray('{a,b}');
+  const textResult = parseTextArray('{a,b}');
+  assert.equal(typeof nameResult, 'string', 'OID 1003 must pass through as a raw string');
+  assert.ok(Array.isArray(textResult), 'OID 1009 must parse into a real JS array');
+  assert.deepEqual(textResult, ['a', 'b']);
+});
+
+test('CONSTRAINTS_SQL / INDEXES_SQL preserve the R2-01 capture shapes', () => {
+  // CONSTRAINTS_SQL: the LEFT JOIN preserves confrelid = 0 PK/UQ rows; the
+  // contype filter includes 'p'; the ordered column arrays are cast explicitly
+  // ::text[]; WITH ORDINALITY preserves the declared column order; conindid is
+  // projected for the constraint <-> backing-index linkage.
+  assert.match(CONSTRAINTS_SQL, /LEFT JOIN pg_class t ON con\.confrelid = t\.oid/);
+  assert.match(CONSTRAINTS_SQL, /contype IN \('f', 'u', 'p'\)/);
+  assert.equal((CONSTRAINTS_SQL.match(/::text\[\]/g) ?? []).length, 2);
+  assert.equal((CONSTRAINTS_SQL.match(/WITH ORDINALITY/g) ?? []).length, 2);
+  assert.match(CONSTRAINTS_SQL, /con\.conindid/);
+  // INDEXES_SQL: the full ordered indkey projection keeps expression keys as
+  // the explicit '<<expression>>' placeholder; indnkeyatts separates key from
+  // INCLUDE positions; index_oid supports conindid linkage; the ordered array
+  // is cast explicitly ::text[].
+  assert.match(INDEXES_SQL, /<<expression>>/);
+  assert.match(INDEXES_SQL, /::text\[\]/);
+  assert.match(INDEXES_SQL, /i\.indnkeyatts/);
+  assert.match(INDEXES_SQL, /ic\.oid AS index_oid/);
+  assert.match(INDEXES_SQL, /WITH ORDINALITY/);
+  assert.match(INDEXES_SQL, /LEFT JOIN pg_attribute/);
+});
+test('R2 correction fault injection: FK conindid null/zero/dangling/composite-wrong-index variants fail at the intended checkpoint (exit 1)', async () => {
+  // Each variant injects a FK conindid fault through the catalog seam and runs
+  // the REAL executeIntegrityCommand('all') chain. The null/zero/dangling
+  // variants corrupt EVERY FK row from the very first pg_constraint capture, so
+  // the chain must stop at the stage-0000 linkage checkpoint (history stops at
+  // the baseline). The composite-wrong-index variant targets
+  // occurrences_task_household_fk, which first exists after 0003, so the chain
+  // must stop at the post-0003 linkage checkpoint (history stops at 4). The
+  // healthy control must still exit 0 — the fault, not the harness shape,
+  // causes the failure.
+  const variants = [
+    {
+      name: 'null FK conindid',
+      fault: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: null } : r)),
+      checkpoint: /stage-0000 catalog/i,
+      historyLen: 1,
+      reason: /zero\/null is rejected|missing conindid/,
+    },
+    {
+      name: 'zero FK conindid',
+      fault: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: '0' } : r)),
+      checkpoint: /stage-0000 catalog/i,
+      historyLen: 1,
+      reason: /zero\/null is rejected|conindid 0/,
+    },
+    {
+      name: 'dangling FK conindid',
+      fault: (rows) => rows.map((r) => (r.contype === 'f' ? { ...r, conindid: '9999999' } : r)),
+      checkpoint: /stage-0000 catalog/i,
+      historyLen: 1,
+      reason: /does not resolve to an index within the same capture/,
+    },
+    {
+      name: 'composite FK conindid -> recurring_tasks_pkey',
+      fault: (rows) => rows.map((r) => (r.conname === 'occurrences_task_household_fk' ? { ...r, conindid: mockPkeyIndexOid('recurring_tasks_pkey') } : r)),
+      checkpoint: /post-0003 catalog/i,
+      historyLen: 4,
+      reason: /backing index key columns/,
+    },
+  ];
+  for (const v of variants) {
+    const harness = integrityHarness({
+      catalogFault: (kind, rows) => (kind === 'constraints' ? v.fault(rows) : undefined),
+    });
+    useMocks(harness);
+    const capture = captureConsole();
+    let exitCode;
+    await capture.run(async () => {
+      exitCode = await executeIntegrityCommand('all');
+    });
+    assert.equal(exitCode, 1, `variant "${v.name}" must exit 1`);
+    const joined = capture.lines.join('\n');
+    assert.match(joined, v.checkpoint, `variant "${v.name}" must fail at the intended checkpoint`);
+    assert.match(joined, v.reason, `variant "${v.name}" must report the corrected FK conindid rejection`);
+    // No downstream mutation beyond the trigger point: the chain stops at the
+    // intended checkpoint (mandatory failure aborts the run).
+    assert.equal(harness.mock.state.history.length, v.historyLen,
+      `variant "${v.name}": history must stop at ${v.historyLen} entr(y/ies)`);
+    // The failed linkage check is recorded as a failed check.
+    assert.ok(failedChecks().some((r) => /linkage/i.test(r.label)),
+      `variant "${v.name}": the linkage failure must be recorded`);
+    assertNoSecret(joined);
+  }
+  // Healthy control: the same harness shape WITHOUT the fault still exits 0.
+  const healthy = integrityHarness();
+  useMocks(healthy);
+  const healthyCapture = captureConsole();
+  let healthyExit;
+  await healthyCapture.run(async () => {
+    healthyExit = await executeIntegrityCommand('all');
+  });
+  assert.equal(healthyExit, 0, 'the healthy control run must exit 0');
 });

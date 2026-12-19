@@ -518,15 +518,18 @@ const STAGE0001_INDEX_EXPECTATIONS = Object.freeze({
   supportingUniqueIndex: null,
 });
 
-// R2-01 (Codex CORRECTION REQUIRED on 6b2446f): the constraint <-> backing
-// index LINKAGE (conindid -> index_oid) is now proven WITHIN THE SAME CAPTURE
-// at every staged catalog proof. Server-generated OIDs are never pinned — the
+// R2-01 (Codex CORRECTION REQUIRED on 6b2446f; corrected again after Codex
+// review of c7992a3): the constraint <-> backing index LINKAGE (conindid ->
+// index_oid) is now proven WITHIN THE SAME CAPTURE at every staged catalog
+// proof. Server-generated OIDs are never pinned — the
 // linkage is proven by MATCHING each approved PK/UQ constraint's conindid
 // against the index_oid values captured in the same result set, requiring the
 // resolved backing index to be on the constraint's source table, unique, valid,
 // ready, with the exact approved ORDERED key columns (no INCLUDE positions, no
-// expression keys). Every approved FK must report conindid 0 and its referenced
-// key must resolve to a captured unique constraint in the same capture.
+// expression keys). Every approved FK carries a NON-ZERO conindid identifying
+// the backing index of its REFERENCED key: it must match the referenced PK/UQ
+// constraint's conindid and resolve, by OID, to that key's backing index in
+// the same capture (zero/null FK conindid is rejected — no fallback).
 const STAGE0000_LINKAGE_EXPECTATIONS = Object.freeze({
   foreignKeys: EXPECTED_BASELINE_FOREIGN_KEYS,
   uniqueConstraints: Object.freeze([]),
@@ -998,7 +1001,8 @@ export async function integrityPostIntegrityCatalogChecks(client) {
     indexResults.every((r) => r.ok));
 
   // R2-01: constraint <-> backing-index linkage WITHIN THE SAME CAPTURE
-  // (18 FK conindid 0; every PK/UQ conindid resolves to its own approved
+  // (every FK conindid is non-zero and identifies the backing index of its
+  // referenced key; every PK/UQ conindid resolves to its own approved
   // backing index inside this single capture).
   const linkageResults = checkIndexLinkage(catalog.constraints, catalog.indexes, STAGE0003_LINKAGE_EXPECTATIONS);
   for (const r of linkageResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);

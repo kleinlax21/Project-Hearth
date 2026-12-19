@@ -632,18 +632,21 @@ export function checkConstraintSet(constraintRows, expectations = null) {
   return results;
 }
 /**
- * R2-01 follow-up (WP4B-1B-R2, Codex CORRECTION REQUIRED on 6b2446f):
- * verify the constraint <-> backing-index LINKAGE (conindid -> index_oid)
- * WITHIN THE SAME CAPTURE.
+ * R2-01 follow-up (WP4B-1B-R2, Codex CORRECTION REQUIRED on 6b2446f;
+ * corrected again after Codex review of c7992a3): verify the constraint <->
+ * backing-index LINKAGE (conindid -> index_oid) WITHIN THE SAME CAPTURE.
  *
  * The previous verification normalized conindid/index_oid but NEVER matched
  * them, so a wrong conindid (e.g. 9999999) or a non-unique backing PK index
- * passed. PostgreSQL catalog semantics relied on (documented, deterministic):
- *   - a PRIMARY KEY / UNIQUE constraint's conindid identifies its backing
- *     index (the <table>_pkey / constraint-named unique index);
- *   - a FOREIGN KEY constraint has NO supporting index: PostgreSQL reports
- *     conindid = 0 for every 'f' row. Any other conindid on an FK row is a
- *     catalog/driver divergence and MUST be rejected;
+ * passed. PostgreSQL 16 catalog semantics relied on
+ * (pg_constraint.conindid — documented, deterministic):
+ *   - a PRIMARY KEY / UNIQUE constraint's conindid identifies its OWN
+ *     backing index (the <table>_pkey / constraint-named unique index);
+ *   - a FOREIGN KEY's conindid identifies the backing index of the
+ *     REFERENCED key — the referenced PK/UQ constraint's supporting index.
+ *     An FK does not create a child index of its own; that has no bearing
+ *     on conindid. A missing/zero FK conindid is a divergence and MUST be
+ *     rejected (no null/zero fallback);
  *   - server-generated OIDs are never pinned: the linkage is proven by
  *     MATCHING conindid against the index_oid values captured in the SAME
  *     result set, not against fixed OID literals.
@@ -653,10 +656,14 @@ export function checkConstraintSet(constraintRows, expectations = null) {
  * index present in the same capture; that index is on the constraint's source
  * table, is unique, valid and ready, carries exactly the approved ORDERED key
  * columns (exact key arity — no INCLUDE positions, no expression keys).
- * Missing or mismatched linkage is rejected. Every approved FK must report
- * conindid 0, and its referenced key must resolve to a captured unique
- * constraint (PK/UQ) on the FK target with EXACTLY the FK's ordered target
- * columns, within the same capture.
+ * For every approved FK this check verifies, in one capture: the constraint
+ * exists; its conindid is NON-ZERO; the approved referenced PK/UQ constraint
+ * (target table + ordered target columns) is captured in the same capture, is
+ * validated and carries the SAME conindid as the FK; and that conindid
+ * resolves, by OID, to an index in the same capture that is on the FK's TARGET
+ * relation, is unique, valid and ready, and carries exactly the FK's approved
+ * ORDERED target columns (exact key arity — no INCLUDE positions, no
+ * expression keys). Missing or mismatched linkage is rejected.
  *
  * @param {Array<Record<string, unknown>>} constraintRows raw pg_constraint rows
  * @param {Array<Record<string, unknown>>} indexRows raw pg_index rows
@@ -742,32 +749,86 @@ export function checkIndexLinkage(constraintRows, indexRows, expectations = null
   add('catalog: every unique constraint (PK/UQ) conindid resolves to its own approved backing index within the same capture (table, ordered key columns, unique, valid, ready, exact key arity, no INCLUDE/expression keys)',
     uniqueProblems.length === 0, uniqueProblems.join('; '));
 
-  // --- 2. Every approved FK must report conindid 0 (PostgreSQL semantics:
-  // foreign keys have no supporting index), and its referenced key must
-  // resolve to a captured unique constraint (PK/UQ) on the FK target with
-  // EXACTLY the FK's ordered target columns, within the same capture.
+  // --- 2. Every approved FK must carry a NON-ZERO conindid that identifies
+  // the backing index of its REFERENCED key (PostgreSQL 16
+  // pg_constraint.conindid): an FK creates no child index of its own — the
+  // field points at the referenced PK/UQ constraint's supporting index. Within
+  // the same capture the FK's conindid must match the referenced constraint's
+  // conindid and resolve, BY OID, to an index on the FK's TARGET relation
+  // carrying exactly the approved ordered target columns. Null/zero FK conindid
+  // is rejected (no fallback); wrong existing indexes (e.g. a composite FK
+  // pointed at a single-column <table>_pkey) are rejected by the ordered key
+  // arity match.
   const fkProblems = [];
+  const referencedKeyCandidates = [...exp.primaryKeys, ...exp.uniqueConstraints];
   for (const expected of exp.foreignKeys) {
     const constraint = constraintByName.get(expected.conname);
     if (!constraint) {
       fkProblems.push(`${expected.conname}: missing`);
       continue;
     }
-    if (constraint.conindid !== null && constraint.conindid !== '0') {
-      fkProblems.push(`${expected.conname}: foreign key reports conindid ${constraint.conindid} (PostgreSQL reports 0 for foreign keys — no supporting index)`);
+    // (a) The FK's conindid must be present and non-zero — a missing/zero FK
+    // conindid is a catalog divergence, never an accepted fallback.
+    if (constraint.conindid === null || constraint.conindid === '0') {
+      fkProblems.push(`${expected.conname}: foreign key reports ${constraint.conindid === null ? 'a missing conindid' : 'conindid 0'} — PostgreSQL 16 identifies the referenced key's backing index by OID (zero/null is rejected, never accepted)`);
+      continue;
     }
-    const referenced = constraints.find(
-      (c) => (c.contype === 'p' || c.contype === 'u')
-        && c.sourceTable === expected.targetTable
-        && c.sourceColumns !== null
-        && c.sourceColumns.length === expected.targetColumns.length
-        && c.sourceColumns.every((col, i) => col === expected.targetColumns[i]),
+    // (b) The approved referenced PK/UQ constraint (target table + ordered
+    // target columns) must be captured in the same capture, validated and
+    // carry the SAME conindid as the FK.
+    const candidates = referencedKeyCandidates.filter(
+      (e) => e.sourceTable === expected.targetTable
+        && Array.isArray(e.sourceColumns)
+        && e.sourceColumns.length === expected.targetColumns.length
+        && e.sourceColumns.every((col, i) => col === expected.targetColumns[i]),
     );
-    if (!referenced) {
-      fkProblems.push(`${expected.conname}: referenced key (${expected.targetTable}(${expected.targetColumns.join(', ')})) not resolvable to a captured unique constraint in the same capture`);
+    if (candidates.length === 0) {
+      fkProblems.push(`${expected.conname}: no approved referenced unique constraint on ${expected.targetTable}(${expected.targetColumns.join(', ')})`);
+    }
+    for (const candidate of candidates) {
+      const capturedReferenced = constraintByName.get(candidate.conname);
+      if (!capturedReferenced) {
+        fkProblems.push(`${expected.conname}: referenced constraint ${candidate.conname} missing from the same capture`);
+        continue;
+      }
+      if (capturedReferenced.validated !== true) {
+        fkProblems.push(`${expected.conname}: referenced constraint ${candidate.conname} not validated`);
+      }
+      if (capturedReferenced.conindid !== constraint.conindid) {
+        fkProblems.push(`${expected.conname}: conindid ${constraint.conindid} != referenced constraint ${candidate.conname} conindid ${capturedReferenced.conindid ?? 'null'}`);
+      }
+    }
+    // (c) The FK's conindid resolves, by OID within the same capture, to an
+    // index on the FK's TARGET relation carrying exactly the approved ordered
+    // target columns (exact key arity — no INCLUDE positions, no expression
+    // keys; unique, valid and ready). Server-generated OIDs are never pinned:
+    // the match is against the index_oid values captured in the same capture.
+    const backing = indexByOid.get(constraint.conindid);
+    if (!backing) {
+      fkProblems.push(`${expected.conname}: conindid ${constraint.conindid} does not resolve to an index within the same capture`);
+      continue;
+    }
+    if (backing.table !== expected.targetTable) {
+      fkProblems.push(`${expected.conname}: backing index is on table ${backing.table} != ${expected.targetTable}`);
+    }
+    if (backing.unique !== true) fkProblems.push(`${expected.conname}: backing index is not unique`);
+    if (backing.valid !== true) fkProblems.push(`${expected.conname}: backing index not valid`);
+    if (backing.ready !== true) fkProblems.push(`${expected.conname}: backing index not ready`);
+    if (backing.keyAtts === null || backing.keyColumns === null) {
+      fkProblems.push(`${expected.conname}: backing index key projection missing`);
+    } else {
+      if (!sameOrderedStrings(backing.keyColumns, expected.targetColumns)) {
+        fkProblems.push(`${expected.conname}: backing index key columns ${JSON.stringify(backing.keyColumns)} != ${JSON.stringify(expected.targetColumns)}`);
+      }
+      if (backing.includeColumns.length > 0) {
+        fkProblems.push(`${expected.conname}: backing index has unexpected INCLUDE positions ${JSON.stringify(backing.includeColumns)}`);
+      }
+      if (backing.keyColumns.some((c) => c === '<<expression>>')) {
+        fkProblems.push(`${expected.conname}: backing index has expression key columns`);
+      }
     }
   }
-  add('catalog: every foreign key reports conindid 0 and its referenced key resolves to a captured unique constraint in the same capture',
+  add('catalog: every foreign key conindid linkage matches the referenced key backing index by OID within the same capture (non-zero, target relation, ordered target columns, validated referenced constraint, unique/valid/ready, exact key arity)',
     fkProblems.length === 0, fkProblems.join('; '));
   return results;
 }
