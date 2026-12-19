@@ -632,6 +632,231 @@ export function checkConstraintSet(constraintRows, expectations = null) {
   return results;
 }
 /**
+ * R2-01 follow-up (WP4B-1B-R2, Codex CORRECTION REQUIRED on 6b2446f):
+ * verify the constraint <-> backing-index LINKAGE (conindid -> index_oid)
+ * WITHIN THE SAME CAPTURE.
+ *
+ * The previous verification normalized conindid/index_oid but NEVER matched
+ * them, so a wrong conindid (e.g. 9999999) or a non-unique backing PK index
+ * passed. PostgreSQL catalog semantics relied on (documented, deterministic):
+ *   - a PRIMARY KEY / UNIQUE constraint's conindid identifies its backing
+ *     index (the <table>_pkey / constraint-named unique index);
+ *   - a FOREIGN KEY constraint has NO supporting index: PostgreSQL reports
+ *     conindid = 0 for every 'f' row. Any other conindid on an FK row is a
+ *     catalog/driver divergence and MUST be rejected;
+ *   - server-generated OIDs are never pinned: the linkage is proven by
+ *     MATCHING conindid against the index_oid values captured in the SAME
+ *     result set, not against fixed OID literals.
+ *
+ * For every approved unique constraint (PK + UQ) this check verifies, in one
+ * capture: the constraint exists and is validated; its conindid resolves to an
+ * index present in the same capture; that index is on the constraint's source
+ * table, is unique, valid and ready, carries exactly the approved ORDERED key
+ * columns (exact key arity — no INCLUDE positions, no expression keys).
+ * Missing or mismatched linkage is rejected. Every approved FK must report
+ * conindid 0, and its referenced key must resolve to a captured unique
+ * constraint (PK/UQ) on the FK target with EXACTLY the FK's ordered target
+ * columns, within the same capture.
+ *
+ * @param {Array<Record<string, unknown>>} constraintRows raw pg_constraint rows
+ * @param {Array<Record<string, unknown>>} indexRows raw pg_index rows
+ * @param {object|null} expectations { foreignKeys, uniqueConstraints, primaryKeys }
+ * @returns {Array<{label: string, ok: boolean, detail: string}>}
+ */
+export function checkIndexLinkage(constraintRows, indexRows, expectations = null) {
+  const exp = expectations ?? {
+    foreignKeys: EXPECTED_WP4_FOREIGN_KEYS,
+    uniqueConstraints: EXPECTED_WP4_UNIQUE_CONSTRAINTS,
+    primaryKeys: EXPECTED_PRIMARY_KEYS,
+  };
+  const results = [];
+  const add = (label, ok, detail = '') => results.push({ label, ok: !!ok, detail });
+  if (!Array.isArray(constraintRows) || !Array.isArray(indexRows)) {
+    add('catalog: linkage inputs are arrays', false, 'constraint or index rows missing');
+    return results;
+  }
+
+  const constraints = constraintRows.map(normalizeConstraintRow);
+  const indexes = indexRows.map(normalizeIndexRow);
+  const constraintByName = new Map();
+  for (const row of constraints) {
+    if (!constraintByName.has(row.conname)) constraintByName.set(row.conname, row);
+  }
+  const indexByOid = new Map();
+  for (const row of indexes) {
+    if (row.indexOid !== null && !indexByOid.has(row.indexOid)) {
+      indexByOid.set(row.indexOid, row);
+    }
+  }
+  // --- 1. Every approved unique constraint (PK + UQ) must carry a conindid
+  // that resolves to ITS OWN approved backing index within the same capture.
+  const uniqueExpectations = [
+    ...exp.primaryKeys.map((e) => ({ ...e, contype: 'p' })),
+    ...exp.uniqueConstraints.map((e) => ({ ...e, contype: 'u' })),
+  ];
+  const uniqueProblems = [];
+  for (const expected of uniqueExpectations) {
+    const constraint = constraintByName.get(expected.conname);
+    if (!constraint) {
+      uniqueProblems.push(`${expected.conname}: missing`);
+      continue;
+    }
+    if (constraint.validated !== true) {
+      uniqueProblems.push(`${expected.conname}: constraint not validated`);
+    }
+    if (constraint.conindid === null) {
+      uniqueProblems.push(`${expected.conname}: missing conindid linkage`);
+      continue;
+    }
+    const backing = indexByOid.get(constraint.conindid);
+    if (!backing) {
+      uniqueProblems.push(`${expected.conname}: conindid ${constraint.conindid} does not resolve to an index within the same capture`);
+      continue;
+    }
+    // Wrong-existing-index defense: the resolved backing index must be the
+    // approved index for this constraint — expected table, ordered key
+    // columns, unique/valid/ready, exact key arity (no INCLUDE positions, no
+    // expression keys). Server-generated OIDs are never pinned: the linkage is
+    // proven by matching conindid against the captured index_oid values.
+    if (backing.table !== expected.sourceTable) {
+      uniqueProblems.push(`${expected.conname}: backing index is on table ${backing.table} != ${expected.sourceTable}`);
+    }
+    if (backing.unique !== true) uniqueProblems.push(`${expected.conname}: backing index is not unique`);
+    if (backing.valid !== true) uniqueProblems.push(`${expected.conname}: backing index not valid`);
+    if (backing.ready !== true) uniqueProblems.push(`${expected.conname}: backing index not ready`);
+    if (backing.keyAtts === null || backing.columns === null) {
+      uniqueProblems.push(`${expected.conname}: backing index key projection missing`);
+    } else {
+      const expectedOrder = expected.sourceColumns ?? null;
+      if (expectedOrder && !sameOrderedStrings(backing.keyColumns, expectedOrder)) {
+        uniqueProblems.push(`${expected.conname}: backing index key columns ${JSON.stringify(backing.keyColumns)} != ${JSON.stringify(expectedOrder)}`);
+      }
+      if (backing.includeColumns.length > 0) {
+        uniqueProblems.push(`${expected.conname}: backing index has unexpected INCLUDE positions ${JSON.stringify(backing.includeColumns)}`);
+      }
+      if (backing.keyColumns.some((c) => c === '<<expression>>')) {
+        uniqueProblems.push(`${expected.conname}: backing index has expression key columns`);
+      }
+    }
+  }
+  add('catalog: every unique constraint (PK/UQ) conindid resolves to its own approved backing index within the same capture (table, ordered key columns, unique, valid, ready, exact key arity, no INCLUDE/expression keys)',
+    uniqueProblems.length === 0, uniqueProblems.join('; '));
+
+  // --- 2. Every approved FK must report conindid 0 (PostgreSQL semantics:
+  // foreign keys have no supporting index), and its referenced key must
+  // resolve to a captured unique constraint (PK/UQ) on the FK target with
+  // EXACTLY the FK's ordered target columns, within the same capture.
+  const fkProblems = [];
+  for (const expected of exp.foreignKeys) {
+    const constraint = constraintByName.get(expected.conname);
+    if (!constraint) {
+      fkProblems.push(`${expected.conname}: missing`);
+      continue;
+    }
+    if (constraint.conindid !== null && constraint.conindid !== '0') {
+      fkProblems.push(`${expected.conname}: foreign key reports conindid ${constraint.conindid} (PostgreSQL reports 0 for foreign keys — no supporting index)`);
+    }
+    const referenced = constraints.find(
+      (c) => (c.contype === 'p' || c.contype === 'u')
+        && c.sourceTable === expected.targetTable
+        && c.sourceColumns !== null
+        && c.sourceColumns.length === expected.targetColumns.length
+        && c.sourceColumns.every((col, i) => col === expected.targetColumns[i]),
+    );
+    if (!referenced) {
+      fkProblems.push(`${expected.conname}: referenced key (${expected.targetTable}(${expected.targetColumns.join(', ')})) not resolvable to a captured unique constraint in the same capture`);
+    }
+  }
+  add('catalog: every foreign key reports conindid 0 and its referenced key resolves to a captured unique constraint in the same capture',
+    fkProblems.length === 0, fkProblems.join('; '));
+  return results;
+}
+
+// ---------------------------------------------------------------------------
+// R2-02/R2-03: deterministic application-state comparison helpers
+// ---------------------------------------------------------------------------
+
+/**
+ * Lenient scalar equality for captured application values — EXACT canonical
+ * comparison, never numeric coercion: the installed node-postgres driver
+ * returns integer columns as strings while the deterministic fixture dataset
+ * stores them as JavaScript numbers, so only the exact canonical string
+ * representation is accepted as equal. SQL NULL is never conflated with a
+ * missing field or an empty string.
+ */
+export function sameScalarValue(a, b) {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  if (a === undefined || b === undefined) return a === b;
+  return String(a) === String(b);
+}
+
+/**
+ * R2-02/R2-03: compare two captured application states (per-table arrays of
+ * value arrays keyed on the stable explicit 'id' first column) and report
+ * missing / added / changed rows PER TABLE. `removedById` approves expected
+ * removals by identity; `changedById` approves expected value changes by
+ * identity. Anything else is a divergence. The comparison is between a
+ * DETERMINISTICALLY BUILT expectation and a capture (or two independently
+ * derived expectations) — never between two self-consistent observations of
+ * the same corrupted state.
+ *
+ * @param {Record<string, Array<Array<unknown>>>} before
+ * @param {Record<string, Array<Array<unknown>>>} after
+ * @param {Record<string, Array<string>>|null} removedById approved removals per table
+ * @param {Record<string, Array<string>>|null} changedById approved value changes per table
+ * @returns {Array<{table: string, ok: boolean, missing: string[], added: string[], changed: string[]}>}
+ */
+export function compareApplicationState(before, after, removedById = null, changedById = null) {
+  const results = [];
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const b = before?.[table] ?? [];
+    const a = after?.[table] ?? [];
+    const bById = new Map(b.map((r) => [String(r[0]), r]));
+    const aById = new Map(a.map((r) => [String(r[0]), r]));
+    const removedApproved = new Set((removedById?.[table] ?? []).map(String));
+    const changedApproved = new Set((changedById?.[table] ?? []).map(String));
+    const missing = [...bById.keys()].filter((id) => !aById.has(id) && !removedApproved.has(id));
+    const added = [...aById.keys()].filter((id) => !bById.has(id));
+    const changed = [...bById.keys()].filter((id) => {
+      if (!aById.has(id) || changedApproved.has(id)) return false;
+      const br = bById.get(id);
+      const ar = aById.get(id);
+      if (br.length !== ar.length) return true;
+      return br.some((value, i) => !sameScalarValue(value, ar[i]));
+    });
+    results.push({
+      table,
+      ok: missing.length === 0 && added.length === 0 && changed.length === 0,
+      missing,
+      added,
+      changed,
+    });
+  }
+  return results;
+}
+
+/** R2-01: the exact approved public application table set (9 tables). */
+export const EXPECTED_APPLICATION_TABLES = Object.freeze(
+  [...FIXTURE_INSERT_ORDER].sort(),
+);
+
+/**
+ * R2-01: the exact application table set at every catalog proof stage — no
+ * missing and no unexpected public table.
+ */
+export function checkApplicationTableSet(tableNames) {
+  const actual = Array.isArray(tableNames) ? [...tableNames].sort() : null;
+  const ok = actual !== null
+    && actual.length === EXPECTED_APPLICATION_TABLES.length
+    && actual.every((t, i) => t === EXPECTED_APPLICATION_TABLES[i]);
+  return [{
+    label: 'catalog: exact application table set (9 tables, no missing or unexpected)',
+    ok,
+    detail: ok ? '' : `found: ${JSON.stringify(tableNames ?? null)}`,
+  }];
+}
+/**
  * Compare captured index rows against the pinned approved index set:
  * presence, table association, uniqueness, validity/readiness, ORDERED key
  * columns (R2-01) and absence of INCLUDE positions (the approved set declares

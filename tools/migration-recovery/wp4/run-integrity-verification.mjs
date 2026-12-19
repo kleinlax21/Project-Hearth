@@ -61,12 +61,18 @@ import {
   captureCatalog,
   checkConstraintSet,
   checkIndexSet,
+  checkIndexLinkage,
   checkColumnMetadata,
   checkExactColumnSet,
   checkHistoryRows,
+  checkApplicationTableSet,
+  compareApplicationState,
+  sameScalarValue,
   EXPECTED_HOUSEHOLD_ID_NULLABILITY,
   EXPECTED_PRIMARY_KEYS,
   EXPECTED_PKEY_INDEXES,
+  EXPECTED_WP4_FOREIGN_KEYS,
+  EXPECTED_WP4_UNIQUE_CONSTRAINTS,
   EXPECTED_WP4_INDEX_KEY_COLUMNS,
   EXPECTED_BASELINE_FOREIGN_KEYS,
   EXPECTED_STAGE0001_FOREIGN_KEYS,
@@ -98,6 +104,7 @@ import {
   captureAllRows,
   captureOriginalRows,
   compareCaptured,
+  ADDITIVE_COLUMNS,
 } from '../run-upgrade-verification.mjs';
 import { describeThrown, registerPasswordFromUrl } from '../safe-report.mjs';
 import { createUpgradeEvidenceRun } from '../wp2b-evidence.mjs';
@@ -106,6 +113,9 @@ import {
   FIXTURE_INSERT_ORDER,
   FIXTURE_ROW_COUNTS,
   BASELINE_COLUMNS,
+  TIMESTAMP_COLUMNS,
+  EXPECTED_OCCURRENCE_IDS,
+  EXPECTED_OCCURRENCE_OWNERSHIP,
   checkFixtureIntegrity,
 } from '../fixtures.mjs';
 
@@ -508,6 +518,31 @@ const STAGE0001_INDEX_EXPECTATIONS = Object.freeze({
   supportingUniqueIndex: null,
 });
 
+// R2-01 (Codex CORRECTION REQUIRED on 6b2446f): the constraint <-> backing
+// index LINKAGE (conindid -> index_oid) is now proven WITHIN THE SAME CAPTURE
+// at every staged catalog proof. Server-generated OIDs are never pinned — the
+// linkage is proven by MATCHING each approved PK/UQ constraint's conindid
+// against the index_oid values captured in the same result set, requiring the
+// resolved backing index to be on the constraint's source table, unique, valid,
+// ready, with the exact approved ORDERED key columns (no INCLUDE positions, no
+// expression keys). Every approved FK must report conindid 0 and its referenced
+// key must resolve to a captured unique constraint in the same capture.
+const STAGE0000_LINKAGE_EXPECTATIONS = Object.freeze({
+  foreignKeys: EXPECTED_BASELINE_FOREIGN_KEYS,
+  uniqueConstraints: Object.freeze([]),
+  primaryKeys: EXPECTED_PRIMARY_KEYS,
+});
+const STAGE0001_LINKAGE_EXPECTATIONS = Object.freeze({
+  foreignKeys: EXPECTED_STAGE0001_FOREIGN_KEYS,
+  uniqueConstraints: Object.freeze([]),
+  primaryKeys: EXPECTED_PRIMARY_KEYS,
+});
+const STAGE0003_LINKAGE_EXPECTATIONS = Object.freeze({
+  foreignKeys: EXPECTED_WP4_FOREIGN_KEYS,
+  uniqueConstraints: EXPECTED_WP4_UNIQUE_CONSTRAINTS,
+  primaryKeys: EXPECTED_PRIMARY_KEYS,
+});
+
 function recordStagedResults(results, scope) {
   for (const r of results) check(`${scope}: ${r.label}`, r.ok, r.detail);
   return results.every((r) => r.ok);
@@ -529,6 +564,16 @@ export async function integrityStage0000CatalogChecks(client) {
   const indexResults = checkIndexSet(catalog.indexes, STAGE0000_INDEX_EXPECTATIONS);
   mandatoryCheck('stage-0000 catalog: complete staged index set (13 explicit + 9 PK)',
     recordStagedResults(indexResults, 'stage-0000 catalog'));
+
+  // R2-01: constraint <-> backing-index linkage WITHIN THE SAME CAPTURE.
+  const linkageResults = checkIndexLinkage(catalog.constraints, catalog.indexes, STAGE0000_LINKAGE_EXPECTATIONS);
+  mandatoryCheck('stage-0000 catalog: constraint <-> backing-index linkage within the same capture',
+    recordStagedResults(linkageResults, 'stage-0000 catalog'));
+
+  // R2-01: the exact application table set at this stage.
+  const tableResults = checkApplicationTableSet(catalog.tables);
+  mandatoryCheck('stage-0000 catalog: exact application table set',
+    recordStagedResults(tableResults, 'stage-0000 catalog'));
 
   const columnResults = checkExactColumnSet(catalog.columns, EXPECTED_BASELINE_COLUMN_METADATA);
   mandatoryCheck('stage-0000 catalog: exact 63-column baseline metadata',
@@ -552,6 +597,16 @@ export async function integrityStage0001CatalogChecks(client) {
   mandatoryCheck('stage-0001 catalog: complete staged index set (14 explicit + 9 PK)',
     recordStagedResults(indexResults, 'stage-0001 catalog'));
 
+  // R2-01: constraint <-> backing-index linkage WITHIN THE SAME CAPTURE.
+  const linkageResults = checkIndexLinkage(catalog.constraints, catalog.indexes, STAGE0001_LINKAGE_EXPECTATIONS);
+  mandatoryCheck('stage-0001 catalog: constraint <-> backing-index linkage within the same capture',
+    recordStagedResults(linkageResults, 'stage-0001 catalog'));
+
+  // R2-01: the exact application table set at this stage.
+  const tableResults = checkApplicationTableSet(catalog.tables);
+  mandatoryCheck('stage-0001 catalog: exact application table set',
+    recordStagedResults(tableResults, 'stage-0001 catalog'));
+
   const columnResults = checkExactColumnSet(catalog.columns, EXPECTED_STAGE0001_COLUMN_METADATA);
   mandatoryCheck('stage-0001 catalog: exact 71-column additive metadata',
     recordStagedResults(columnResults, 'stage-0001 catalog'));
@@ -573,6 +628,225 @@ export function integrityStage0002CatalogUnchangedChecks(before, after) {
   const identical = shape(before) === shape(after);
   check('stage-0002 catalog: data-only migration leaves the catalog shape identical', identical);
   mandatoryCheck('stage-0002 catalog: data-only migration leaves the catalog shape identical', identical);
+}
+// ---------------------------------------------------------------------------
+// R2-02 (Codex CORRECTION REQUIRED on 6b2446f): deterministic expected
+// application state at each transition.
+//
+// The previous verification compared before/after captures TO EACH OTHER — a
+// self-consistent comparison that passed even when the STORED data diverged
+// from the deterministic fixtures (independently reproduced faults 3–6: a
+// mutated fixture value, a changed additive value, a premature ownership and a
+// changed additive value after the backfill all flowed silently into the
+// preservation comparisons). Each transition is now verified against an
+// expectation built INDEPENDENTLY of the captured rows:
+//   * before 0001 (fixtures stage): every stored value equals the
+//     deterministic fixture dataset (all 63 baseline columns, nine tables);
+//   * after 0001: every stored field equals the expanded expectation — the 63
+//     baseline columns plus the eight additive 0001 columns at their pinned
+//     driver-side defaults, task_occurrences.household_id NULL for all five
+//     fixture occurrences (premature ownership is rejected here);
+//   * after 0002: the complete 71-field state equals the post-0001 state
+//     EXCEPT the five approved ownership assignments (household_id NULL ->
+//     fixture-derived parent household) by occurrence ID.
+// ---------------------------------------------------------------------------
+
+/**
+ * The driver-side representation of the eight additive 0001 column defaults,
+ * pinned from the approved 0001_additive_stage2a.sql defaults — NOT derived
+ * from verified rows. The installed node-postgres driver returns integer
+ * columns as strings, so the pinned values use the canonical string form
+ * ('1', '0'); sameScalarValue accepts the exact canonical representation only
+ * (no numeric coercion).
+ */
+export const EXPECTED_ADDITIVE_DRIVER_VALUES = Object.freeze({
+  recurring_tasks: Object.freeze({
+    interval_days: '1',
+    start_mode: 'date',
+    start_date: null,
+    supply_product_id: null,
+    supply_location_id: null,
+    supply_quantity: '1',
+  }),
+  stock_balances: Object.freeze({ threshold: '0' }),
+  task_occurrences: Object.freeze({ household_id: null }),
+});
+
+/**
+ * Render a fixture timestamp to the exact to_char 'YYYY-MM-DD HH24:MI:SS.US'
+ * representation used by the capture queries: six fractional decimal places,
+ * no timezone conversion, SQL NULL preserved (R2A-02).
+ */
+function renderCapturedTimestamp(value) {
+  if (value === null || value === undefined) return null;
+  const m = String(value).match(/^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})(?:\.(\d+))?$/);
+  if (!m) return String(value);
+  const frac = (m[2] ?? '').padEnd(6, '0').slice(0, 6);
+  return `${m[1]}.${frac}`;
+}
+
+/**
+ * The deterministic expected BASELINE state (63 columns) of the nine
+ * application tables, built ONLY from the given fixture dataset. Timestamp
+ * columns carry the capture's to_char representation.
+ */
+export function expectedBaselineState(fixtures) {
+  const out = {};
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const cols = BASELINE_COLUMNS[table];
+    const timestampCols = new Set(TIMESTAMP_COLUMNS[table] ?? []);
+    out[table] = (fixtures[table] ?? []).map((row) => cols.map((c) => {
+      const value = row[c] ?? null;
+      return timestampCols.has(c) ? renderCapturedTimestamp(value) : value;
+    }));
+  }
+  return out;
+}
+
+/**
+ * Ownership mapping (occurrence ID -> fixture-derived parent household ID)
+ * built ONLY from the given fixture dataset — mirrors the authoritative
+ * parent-task derivation of the 0002 backfill, never derived from captured
+ * rows.
+ */
+export function ownershipFromFixtures(fixtures) {
+  const out = {};
+  for (const o of fixtures.task_occurrences ?? []) {
+    const task = (fixtures.recurring_tasks ?? []).find(
+      (t) => String(t.id) === String(o.task_id),
+    );
+    out[String(o.id)] = task ? task.household_id ?? null : null;
+  }
+  return out;
+}
+
+/**
+ * The deterministic expected EXPANDED state (all 71 fields) after 0001: the
+ * 63 baseline columns from the fixture dataset plus the eight additive 0001
+ * columns at their pinned driver-side defaults. When `ownershipByOccurrenceId`
+ * is provided, task_occurrences.household_id carries that (backfilled)
+ * ownership instead of NULL.
+ */
+export function expectedExpandedState(fixtures, ownershipByOccurrenceId = null) {
+  const out = {};
+  for (const table of FIXTURE_INSERT_ORDER) {
+    const cols = [...BASELINE_COLUMNS[table], ...(ADDITIVE_COLUMNS[table] ?? [])];
+    const timestampCols = new Set(TIMESTAMP_COLUMNS[table] ?? []);
+    const additiveDefs = EXPECTED_ADDITIVE_DRIVER_VALUES[table] ?? {};
+    out[table] = (fixtures[table] ?? []).map((row) => cols.map((c) => {
+      if (table === 'task_occurrences' && c === 'household_id') {
+        return ownershipByOccurrenceId === null
+          ? null
+          : ownershipByOccurrenceId[String(row.id)] ?? null;
+      }
+      if (Object.prototype.hasOwnProperty.call(additiveDefs, c)) return additiveDefs[c];
+      const value = row[c] ?? null;
+      return timestampCols.has(c) ? renderCapturedTimestamp(value) : value;
+    }));
+  }
+  return out;
+}
+
+/**
+ * R2-02: MANDATORY pre-0001 data proof — every stored baseline value equals
+ * the deterministic fixture dataset (all 63 baseline columns, nine tables).
+ * A corrupted stored value can no longer flow silently into the preservation
+ * comparisons (independently reproduced fault 3).
+ */
+export async function integrityFixtureStateChecks(client) {
+  const captured = await captureOriginalRows(client);
+  const expected = expectedBaselineState(seams.fixtures);
+  const comparisons = compareApplicationState(expected, captured);
+  for (const c of comparisons) {
+    check(`fixture state: ${c.table} stored values match the deterministic fixtures`, c.ok,
+      c.ok ? '' : `missing=${c.missing.length} added=${c.added.length} changed=${c.changed.length}`);
+  }
+  mandatoryCheck('fixture state: all nine application tables match the deterministic fixtures (63 baseline columns)',
+    comparisons.every((c) => c.ok));
+}
+
+/**
+ * R2-02: MANDATORY post-0001 data proof — every stored field (all 71) equals
+ * the deterministic expanded expectation, INCLUDING the eight additive defaults
+ * and the five NULL task_occurrences ownerships. Detects premature ownership
+ * (independently reproduced fault 5) and changed additive values (fault 4)
+ * BEFORE 0002 runs. Returns the captured 71-column state for the 0002
+ * transition comparison.
+ */
+export async function integrityExpandedStateChecks(client) {
+  const captured = await captureAllRows(client);
+  const expected = expectedExpandedState(seams.fixtures);
+  const comparisons = compareApplicationState(expected, captured);
+  for (const c of comparisons) {
+    check(`additive transition: ${c.table} all 71 fields match the deterministic expectation after 0001`, c.ok,
+      c.ok ? '' : `missing=${c.missing.length} added=${c.added.length} changed=${c.changed.length}`);
+  }
+  mandatoryCheck('additive transition: all nine application tables match the deterministic 71-field expectation after 0001',
+    comparisons.every((c) => c.ok));
+  return captured;
+}
+
+/**
+ * R2-02: MANDATORY post-0002 data proof — the complete 71-column state must
+ * be identical to the post-0001 capture EXCEPT the five approved ownership
+ * assignments (task_occurrences.household_id NULL -> fixture-derived parent
+ * household) by occurrence ID. Detects unapproved value changes during the
+ * backfill transition (independently reproduced fault 6) and verifies each
+ * approved assignment exactly.
+ */
+export async function integrityBackfillTransitionChecks(client, beforeFull) {
+  const afterFull = await captureAllRows(client);
+  const approvedChanged = Object.freeze({ task_occurrences: [...EXPECTED_OCCURRENCE_IDS] });
+  const comparisons = compareApplicationState(beforeFull, afterFull, null, approvedChanged);
+  for (const c of comparisons) {
+    check(`backfill transition: ${c.table} identical to the post-0001 state except the approved ownership assignments`, c.ok,
+      c.ok ? '' : `missing=${c.missing.length} added=${c.added.length} changed=${c.changed.length}`);
+  }
+  const ownershipProblems = approvedOwnershipAssignmentProblems(beforeFull, afterFull);
+  check('backfill transition: the five approved ownership assignments are exactly household_id NULL -> fixture-derived parent',
+    ownershipProblems.length === 0, ownershipProblems.join('; '));
+  mandatoryCheck('backfill transition: 0002 changed ONLY the five approved ownership assignments',
+    comparisons.every((c) => c.ok) && ownershipProblems.length === 0);
+}
+
+/**
+ * Per-occurrence verification of the five approved 0002 assignments: the
+ * ownership was NULL before the backfill, equals the fixture-derived parent
+ * household after it, and every OTHER column of the five rows is unchanged.
+ * Identities only — raw rows are never serialized into diagnostics.
+ */
+function approvedOwnershipAssignmentProblems(beforeFull, afterFull) {
+  const problems = [];
+  const beforeById = new Map((beforeFull.task_occurrences ?? []).map((r) => [String(r[0]), r]));
+  const afterById = new Map((afterFull.task_occurrences ?? []).map((r) => [String(r[0]), r]));
+  // household_id is the FIRST additive column: its index equals the baseline
+  // column count (captureAllRows appends the additive columns after the
+  // baseline ones).
+  const hhIndex = BASELINE_COLUMNS.task_occurrences.length;
+  for (const id of EXPECTED_OCCURRENCE_IDS) {
+    const key = String(id);
+    const before = beforeById.get(key);
+    const after = afterById.get(key);
+    if (!before || !after) {
+      problems.push(`${key}: occurrence missing across the 0002 transition`);
+      continue;
+    }
+    const expectedHH = EXPECTED_OCCURRENCE_OWNERSHIP[key]?.householdId ?? null;
+    if (!sameScalarValue(before[hhIndex], null)) {
+      problems.push(`${key}: ownership was already resolved before 0002`);
+    }
+    if (!sameScalarValue(after[hhIndex], expectedHH)) {
+      problems.push(`${key}: post-backfill ownership does not match the fixture-derived parent`);
+    }
+    for (let i = 0; i < before.length; i += 1) {
+      if (i === hhIndex) continue;
+      if (!sameScalarValue(before[i], after[i])) {
+        problems.push(`${key}: column position ${i} changed outside the approved ownership assignment`);
+        break;
+      }
+    }
+  }
+  return problems;
 }
 
 // ---------------------------------------------------------------------------
@@ -722,6 +996,20 @@ export async function integrityPostIntegrityCatalogChecks(client) {
   for (const r of indexResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
   mandatoryCheck('post-0003 catalog: complete approved index set',
     indexResults.every((r) => r.ok));
+
+  // R2-01: constraint <-> backing-index linkage WITHIN THE SAME CAPTURE
+  // (18 FK conindid 0; every PK/UQ conindid resolves to its own approved
+  // backing index inside this single capture).
+  const linkageResults = checkIndexLinkage(catalog.constraints, catalog.indexes, STAGE0003_LINKAGE_EXPECTATIONS);
+  for (const r of linkageResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
+  mandatoryCheck('post-0003 catalog: constraint <-> backing-index linkage within the same capture',
+    linkageResults.every((r) => r.ok));
+
+  // R2-01: the exact application table set at this stage.
+  const tableResults = checkApplicationTableSet(catalog.tables);
+  for (const r of tableResults) check(`post-0003 catalog: ${r.label}`, r.ok, r.detail);
+  mandatoryCheck('post-0003 catalog: exact application table set',
+    tableResults.every((r) => r.ok));
 
   const columnExpectations = {
     ...EXPECTED_ADDITIVE_COLUMN_METADATA,
@@ -918,6 +1206,10 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   await insertIntegrityFixtures(client);
   const fixtureCounts = await integrityFixtureCountChecks(client);
   record('fixtureCounts', fixtureCounts);
+  // R2-02: MANDATORY pre-0001 data proof — every stored value must equal the
+  // deterministic fixture dataset (all 63 baseline columns). A corrupted stored
+  // value can no longer flow silently into the preservation comparisons.
+  await integrityFixtureStateChecks(client);
 
   // --- Stage 5: additive migration 0001 (staged prefix 2) ------------------
   stage('additive-migration');
@@ -936,6 +1228,10 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   }
   mandatoryCheck('baseline preservation after 0001: all nine application tables unchanged',
     additivePreservation.every((p) => p.ok));
+  // R2-02: MANDATORY post-0001 data proof — all 71 fields vs the deterministic
+  // expanded expectation (additive defaults + five NULL ownerships). Detects
+  // premature ownership and changed additive values BEFORE 0002 runs.
+  const afterAdditiveFullRows = await integrityExpandedStateChecks(client);
   // R2-02: exact staged catalog proof after 0001 (16 FK / 9 PK / 0 UQ /
   // 14 explicit indexes / exact 71-column metadata). MANDATORY.
   await integrityStage0001CatalogChecks(client);
@@ -951,6 +1247,10 @@ export async function coreIntegrityScenario({ client, migrateFn, evidence = null
   const catalogAfterBackfill = await captureCatalog(client);
   integrityStage0002CatalogUnchangedChecks(catalogBeforeBackfill, catalogAfterBackfill);
   await integrityHistoryChecks(client, 3, 'after backfill');
+  // R2-02: MANDATORY post-0002 data proof — the complete 71-field state must
+  // equal the post-0001 state EXCEPT the five approved ownership assignments
+  // (household_id NULL -> fixture-derived parent) by occurrence ID.
+  await integrityBackfillTransitionChecks(client, afterAdditiveFullRows);
   const ownershipRows = await integrityBackfillOwnershipChecks(client);
   // R1-04: persist the observed ownership SUMMARY, never full row dumps.
   record('backfillOwnership', ownershipSummary(ownershipRows));

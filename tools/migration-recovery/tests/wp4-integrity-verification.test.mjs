@@ -176,6 +176,25 @@ function actionCode(rule) {
   return { 'no action': 'a', cascade: 'c', 'set null': 'n', restrict: 'r', 'set default': 'd' }[rule];
 }
 
+// R2-01: deterministic synthetic OID scheme SHARED by the constraint and index
+// mocks so the conindid <-> index_oid LINKAGE is consistent WITHIN a capture.
+// Server-generated OIDs are never pinned in production; the mock emulates a
+// coherent PostgreSQL 16 catalog where every PRIMARY KEY / UNIQUE constraint's
+// conindid resolves to its own backing index's index_oid in the same capture,
+// and every FOREIGN KEY reports conindid 0 (foreign keys have no supporting
+// index). The bases mirror the literal offsets indexRows already used, so the
+// two producers can never drift apart.
+const MOCK_EXPLICIT_INDEX_OID_BASE = 16400;
+const MOCK_PKEY_INDEX_OID_BASE = 16500;
+function mockExplicitIndexOid(indexName) {
+  const i = EXPECTED_WP4_EXPLICIT_INDEXES.findIndex((e) => e.indexName === indexName);
+  return i === -1 ? null : String(MOCK_EXPLICIT_INDEX_OID_BASE + i);
+}
+function mockPkeyIndexOid(pkeyName) {
+  const i = EXPECTED_PKEY_INDEXES.indexOf(pkeyName);
+  return i === -1 ? null : String(MOCK_PKEY_INDEX_OID_BASE + i);
+}
+
 // R2-02: the mock emulates the STAGED catalog faithfully — the FK count tracks
 // the applied migration stage (14 after 0000, 16 after 0001, 18 after 0003)
 // so the runner's exact per-stage staged proof is exercised, not bypassed.
@@ -193,10 +212,16 @@ function constraintRows(state) {
     target_columns: [...e.targetColumns],
     confdeltype: actionCode(e.deleteRule),
     confupdtype: actionCode(e.updateRule),
+    // R2-01: PostgreSQL reports conindid 0 for foreign keys (no supporting
+    // index). The mock emulates that exact shape so the linkage check is
+    // exercised, not bypassed.
+    conindid: '0',
   }));
   // R2-01: the capture now includes the nine contype 'p' rows
   // (confrelid = 0 -> NULL referenced relation). The mock emulates the real
-  // catalog shape so the PK verification is exercised, not bypassed.
+  // catalog shape so the PK verification is exercised, not bypassed. Each PK
+  // constraint's conindid resolves to its own backing <table>_pkey index's
+  // index_oid WITHIN THE SAME CAPTURE (shared OID scheme above).
   for (const name of EXPECTED_PKEY_INDEXES) {
     rows.push({
       conname: name,
@@ -208,7 +233,7 @@ function constraintRows(state) {
       target_columns: null,
       confdeltype: null,
       confupdtype: null,
-      conindid: null,
+      conindid: mockPkeyIndexOid(name),
     });
   }
   if (state.integrityApplied) {
@@ -222,7 +247,9 @@ function constraintRows(state) {
       target_columns: null,
       confdeltype: 'a',
       confupdtype: 'a',
-      conindid: null,
+      // R2-01: the unique constraint's conindid resolves to its backing unique
+      // index's index_oid within the same capture.
+      conindid: mockExplicitIndexOid('recurring_tasks_id_household_uq'),
     });
   }
   return rows;
@@ -247,7 +274,7 @@ function indexRows(state) {
       indisready: true,
       index_columns: cols ? [...cols] : null,
       indnkeyatts: cols ? cols.length : null,
-      index_oid: String(16400 + i),
+      index_oid: String(MOCK_EXPLICIT_INDEX_OID_BASE + i),
     };
   });
   rows.push(...EXPECTED_PKEY_INDEXES.map((name, i) => ({
@@ -258,7 +285,7 @@ function indexRows(state) {
     indisready: true,
     index_columns: ['id'],
     indnkeyatts: 1,
-    index_oid: String(16500 + i),
+    index_oid: String(MOCK_PKEY_INDEX_OID_BASE + i),
   })));
   return rows;
 }
@@ -2749,4 +2776,82 @@ test('R2: healthy mock run records every staged catalog proof and exits 0', asyn
   assert.ok(results.some((r) => r.label.startsWith('repeatability: complete catalog identical')),
     'the repeatability catalog comparison must be recorded');
   assertNoSecret(cap.lines.join('\n'));
+});
+// ── Fault-injection regressions for the Codex-flagged false passes ──
+//
+// Each test below drives a MOCK-ONLY fault through the same harness used by
+// the healthy control run, then asserts the corresponding mandatory proof
+// actually fails closed. These are the regression tests that close R2-01
+// (constraint <-> backing-index linkage), R2-02 (actual application data
+// per migration transition) and R2-03 (in-transaction unrelated-row
+// survival). They never touch a real database.
+
+test('R2-01 fault injection: a wrong conindid on a PK row fails the linkage checkpoint (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  let fired = 0;
+  const harness = integrityHarness({
+    catalogFault: (kind, rows) => {
+      if (kind === 'constraints') {
+        fired += 1;
+        return rows.map((r) => (r.contype === 'p' ? { ...r, conindid: '9999999' } : r));
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1, 'the run must exit 1 when the linkage proof is corrupted');
+  assert.ok(fired > 0, 'the catalog fault must have fired at least once');
+  const failed = failedChecks();
+  assert.ok(
+    failed.some((r) => r.label.includes('linkage')),
+    `expected a linkage failure, got: ${failed.map((r) => r.label).join(' | ')}`,
+  );
+  assertNoSecret(cap.lines.join('\n'));
+});
+
+test('R2-02 fault injection: a mutated fixture value fails the fixture-state checkpoint (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  let corrupted = 0;
+  const harness = integrityHarness({
+    queryFault: (sql, params) => {
+      // task_occurrences baseline column order is
+      // [id, task_id, due_date, completed_at, completed_by, operation_id];
+      // completed_by (index 4) is nullable and not FK-checked at this stage,
+      // so this corruption can ONLY be caught by the value-level proof.
+      if (corrupted === 0 && sql.startsWith('insert into task_occurrences')
+        && Array.isArray(params) && params.length > 4) {
+        corrupted += 1;
+        params[4] = 'mutated-fixture-value';
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1, 'the run must exit 1 when a stored fixture value is corrupted');
+  assert.equal(corrupted, 1, 'the injection must fire exactly once');
+  const failed = failedChecks();
+  assert.ok(
+    failed.some((r) => r.label.startsWith('fixture state:')),
+    `expected a fixture-state failure, got: ${failed.map((r) => r.label).join(' | ')}`,
+  );
+  assertNoSecret(cap.lines.join('\n'));
+});
+
+test('R2-03 fault injection: same-count cascade corruption fails scenario I (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness({ sameCountCascadeCorruptionId: OCC.A_FILTER_DONE });
+  useMocks(harness);
+  configureSeams({ poolFactory: () => harness.pool, evidenceDir: null });
+  const cap = captureConsole();
+  const code = await cap.run(() => executeIntegrityCommand('all'));
+  assert.equal(code, 1, 'the run must exit 1 when an in-transaction row is corrupted');
+  const joined = cap.lines.join('\n');
+  assert.ok(/scenario I/i.test(joined), 'scenario I must report the corruption');
+  assertNoSecret(joined);
 });

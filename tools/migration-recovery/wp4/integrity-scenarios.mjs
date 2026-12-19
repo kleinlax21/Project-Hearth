@@ -23,6 +23,7 @@
  */
 import { redactSensitive } from '../safe-report.mjs';
 import { captureAllRows } from '../run-upgrade-verification.mjs';
+import { compareApplicationState } from './integrity-catalog.mjs';
 import {
   EXPECTED_OCCURRENCE_OWNERSHIP,
   EXPECTED_OCCURRENCE_IDS,
@@ -578,8 +579,18 @@ export async function scenarioH(client) {
  * they persisted inside the transaction) and are observed GONE by identity
  * after it, while a fixture occurrence under a different task is observed
  * row-level still present (same-count cascade corruption is detectable).
+ * The COMPLETE nine-table application state (all 71 columns) captured before
+ * the controlled inserts must be IDENTICAL after the cascade — no unrelated
+ * row may be mutated, added or removed inside the transaction.
  */
 export async function scenarioI(client) {
+  // R2-03: capture the COMPLETE nine-table application state (all 71 columns)
+  // BEFORE the controlled inserts, inside the transaction. The post-cascade
+  // comparison below proves the controlled chain is entirely gone AND every
+  // surviving row is identical across every column — a mutation of UNRELATED
+  // rows inside the transaction is detected here, even though the scenario's
+  // ROLLBACK would otherwise erase it from the final state.
+  const stateBefore = await captureAllRows(client);
   await q(client, INSERT_TASK_SQL, [SCEN.TASK_I, HOUSEHOLD_A, 'WP4B scenario I', 'weekly', '2026-04-16', '2026-04-23', null, '2026-04-01']);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_I_1, SCEN.TASK_I, '2026-04-16', null, null, SCEN.OP_I_1, HOUSEHOLD_A]);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_I_2, SCEN.TASK_I, '2026-04-23', null, null, SCEN.OP_I_2, HOUSEHOLD_A]);
@@ -616,6 +627,19 @@ export async function scenarioI(client) {
   }
   const totalRows = await q(client, SELECT_OCC_TOTAL_SQL);
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('I', `fixture occurrence count changed after cascade: ${JSON.stringify(totalRows)}`);
+  // R2-03: MANDATORY in-transaction full-state proof — after the controlled
+  // cascade the nine-table state must be IDENTICAL to the pre-insert capture
+  // (every column, every surviving row): the controlled chain fully removed,
+  // no unrelated row mutated or removed. Identities only in diagnostics.
+  const stateAfter = await captureAllRows(client);
+  const drift = compareApplicationState(stateBefore, stateAfter);
+  const driftProblem = drift.find(
+    (c) => !c.ok || c.missing.length > 0 || c.added.length > 0 || c.changed.length > 0,
+  );
+  if (driftProblem) {
+    throw new ScenarioFailure('I',
+      `controlled cascade altered unrelated application state in ${driftProblem.table}: missing=${driftProblem.missing.length} added=${driftProblem.added.length} changed=${driftProblem.changed.length}`);
+  }
   return successOutcome('I');
 }
 
@@ -628,9 +652,19 @@ export async function scenarioI(client) {
  * household/task/occurrences are observed by identity BEFORE the cascade
  * DELETE and observed GONE by identity after it, while the fixture
  * households A and B and a fixture occurrence are observed row-level still
- * present with their expected identities.
+ * present with their expected identities, and the COMPLETE nine-table
+ * application state (all 71 columns) captured before the controlled inserts
+ * must be IDENTICAL after the cascade — no unrelated row may be mutated,
+ * added or removed inside the transaction.
  */
 export async function scenarioJ(client) {
+  // R2-03: capture the COMPLETE nine-table application state (all 71 columns)
+  // BEFORE the controlled inserts, inside the transaction. The post-cascade
+  // comparison below proves the controlled chain is entirely gone AND every
+  // surviving row is identical across every column — a mutation of UNRELATED
+  // rows inside the transaction is detected here, even though the scenario's
+  // ROLLBACK would otherwise erase it from the final state.
+  const stateBefore = await captureAllRows(client);
   await q(client, INSERT_HOUSEHOLD_SQL, [SCEN.HH_J, 'WP4B scenario J', 'UTC', '2026-04-01']);
   await q(client, INSERT_TASK_SQL, [SCEN.TASK_J, SCEN.HH_J, 'WP4B scenario J task', 'weekly', '2026-04-16', '2026-04-23', null, '2026-04-01']);
   await q(client, INSERT_OCCURRENCE_SQL, [SCEN.OCC_J_1, SCEN.TASK_J, '2026-04-16', null, null, SCEN.OP_J_1, SCEN.HH_J]);
@@ -685,6 +719,19 @@ export async function scenarioJ(client) {
   if (!isCount(totalRows, 5)) throw new ScenarioFailure('J', `fixture occurrence count changed after household cascade: ${JSON.stringify(totalRows)}`);
   const hhCountRows = await q(client, SELECT_HH_TOTAL_SQL);
   if (!isCount(hhCountRows, 2)) throw new ScenarioFailure('J', `fixture household count changed after cascade: ${JSON.stringify(hhCountRows)}`);
+  // R2-03: MANDATORY in-transaction full-state proof — after the controlled
+  // cascade the nine-table state must be IDENTICAL to the pre-insert capture
+  // (every column, every surviving row): the controlled chain fully removed,
+  // no unrelated row mutated or removed. Identities only in diagnostics.
+  const stateAfter = await captureAllRows(client);
+  const drift = compareApplicationState(stateBefore, stateAfter);
+  const driftProblem = drift.find(
+    (c) => !c.ok || c.missing.length > 0 || c.added.length > 0 || c.changed.length > 0,
+  );
+  if (driftProblem) {
+    throw new ScenarioFailure('J',
+      `controlled cascade altered unrelated application state in ${driftProblem.table}: missing=${driftProblem.missing.length} added=${driftProblem.added.length} changed=${driftProblem.changed.length}`);
+  }
   return successOutcome('J');
 }
 /** K: legitimate same-household task reassignment succeeds and is observable. */
