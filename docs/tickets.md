@@ -205,7 +205,9 @@ Prioritized backlog organized by stage.
     - This closes the coverage gaps noted in the WP4B-1B-R2-FU/FU2 records: dedicated additive-transition and backfill-transition fault injections and the scenario-J row-level fault now exist
     - Regression: `node --test tools/migration-recovery/tests/` — **384/384 PASS, 0 fail, 0 skipped, exit 0** (378 preserved + 6 new); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — **5/5 PASS, exit 0**. Mock-only: no live CLI/DB/Docker/ports/network/credentials; no production changes; approved migration artifacts unchanged
     - This record documents self-verification only; integrated review pending
-  - [ ] **2A.1B-WP4B-2** — live PostgreSQL verification of the occurrence-integrity chain — NOT started; requires separate authorization
+  - [ ] **2A.1B-WP4B-2** — live PostgreSQL verification of the occurrence-integrity chain — **BLOCKED — CODEX REVIEW; no live verification performed in these sessions; populated target untouched**
+  - WP4B-2-J-01 (2026-12-19 authorized live run, PostgreSQL 16.16): Scenario J household DELETE rejected by parent-side FK `occurrences_household_fk` on `task_occurrences`; SQLSTATE NOT_CAPTURED; 284 checks passed, 1 failed, exit 1; 0 repairs; D2 remedy awaits Codex-reviewed authorization
+  - WP4B-2-BASE-01 (2026-12-30, offline): Codex confirmed the import-purity test's unconditional absence assertion (`wp4-integrity-verification.test.mjs:953`) wrongly assumed the preserved live `evidence-wp4/` root must be absent; baseline 383/384 exit 1 reproduced offline; reviewed attempt 1 applies a content-fingerprint before/after comparison per Codex guidance — VERIFIED offline: focused 2/2 exit 0, full recovery 385/385 (384 retained + 1 new), WP4 static 5/5, all exit 0; no live success claimed
 - [ ] **2A.1C** — Active household selection
   - Replace `getActiveHousehold()` first-record shortcut with explicit selection
   - Add session/header-based household context

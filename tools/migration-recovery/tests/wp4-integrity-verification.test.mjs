@@ -22,7 +22,39 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import {
+// WP4B-2-BASE-01 (Codex-reviewed): the runner import is a top-level await so
+// the evidence-state fingerprint can be captured immediately before and after
+// the FIRST runner import. A boolean exists-before/after comparison would miss
+// writes inside an already-existing root; the fingerprint covers absence,
+// creation and nested content/mtime changes.
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+// R1-04: the approved WP4 evidence root is tools/migration-recovery/evidence-wp4/
+// (sibling of evidence-wp2b/evidence-wp3), NOT nested under wp4/.
+const EVIDENCE_WP4_DIR = path.join(HERE, '..', 'evidence-wp4');
+
+function evidenceFingerprint(root) {
+  const hash = crypto.createHash('sha256');
+  function visit(file, rel) {
+    const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!st && !rel) { hash.update('absent'); return; }
+    if (!st || (!rel && !st.isDirectory()) || (!st.isDirectory() && !st.isFile())) {
+      throw new Error('Unexpected WP4 evidence entry');
+    }
+    const kind = st.isDirectory() ? 'dir' : 'file';
+    const content = st.isFile()
+      ? crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+      : null;
+    hash.update(JSON.stringify([rel, kind, st.mtimeNs.toString(), content]));
+    if (st.isDirectory()) {
+      for (const name of fs.readdirSync(file).sort()) visit(path.join(file, name), rel + '/' + name);
+    }
+  }
+  visit(root, '');
+  return hash.digest('hex');
+}
+
+const RUNNER_IMPORT_FP_BEFORE = evidenceFingerprint(EVIDENCE_WP4_DIR);
+const {
   executeIntegrityCommand,
   coreIntegrityScenario,
   configureSeams,
@@ -42,10 +74,11 @@ import {
   createIntegrityPool,
   withIntegrityClient,
   EXPECTED_ADDITIVE_COLUMN_METADATA,
-  EVIDENCE_WP4_DIR as RUNNER_EVIDENCE_WP4_DIR,
+  EVIDENCE_WP4_DIR: RUNNER_EVIDENCE_WP4_DIR,
   SUPPORTED_INTEGRITY_COMMANDS,
   integrityExecutionMode,
-} from '../wp4/run-integrity-verification.mjs';
+} = await import('../wp4/run-integrity-verification.mjs');
+const RUNNER_IMPORT_FP_AFTER = evidenceFingerprint(EVIDENCE_WP4_DIR);
 import {
   SCEN,
   SCENARIOS,
@@ -96,11 +129,9 @@ const MOCK_URL =
   'postgresql://hearth_integrity_test:wp4b_mock_only@127.0.0.1:5437/hearth_migration_integrity_test';
 process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
 
-const HERE = path.dirname(fileURLToPath(import.meta.url));
+// HERE and EVIDENCE_WP4_DIR are declared above the top-level runner import
+// (WP4B-2-BASE-01) so the evidence fingerprint can bracket the first import.
 const WP4_MIGRATIONS = path.join(HERE, '..', 'wp4', 'migrations');
-// R1-04: the approved WP4 evidence root is tools/migration-recovery/evidence-wp4/
-// (sibling of evidence-wp2b/evidence-wp3), NOT nested under wp4/.
-const EVIDENCE_WP4_DIR = path.join(HERE, '..', 'evidence-wp4');
 const sha256File = (p) =>
   crypto.createHash('sha256').update(fs.readFileSync(p)).digest('hex');
 const HASH_0000 = sha256File(path.join(WP4_MIGRATIONS, '0000_mean_spectrum.sql'));
@@ -925,6 +956,12 @@ afterEach(() => {
 // ---------------------------------------------------------------------------
 
 test('the integrity runner has no import-time side effects', async () => {
+  // WP4B-2-BASE-01: importing the real runner must leave the evidence state
+  // unchanged — the fingerprint pair captured at module scope immediately
+  // before and after the first runner import must be equal, whether the root
+  // is absent or already exists.
+  assert.equal(RUNNER_IMPORT_FP_AFTER, RUNNER_IMPORT_FP_BEFORE,
+    'importing the integrity runner must not change the WP4 evidence state');
   const { execFileSync } = await import('node:child_process');
   const script = path.join(os.tmpdir(), `wp4b-import-probe-${process.pid}.mjs`);
   fs.writeFileSync(
@@ -932,6 +969,7 @@ test('the integrity runner has no import-time side effects', async () => {
     `const mod = await import(${JSON.stringify(new URL(`../wp4/run-integrity-verification.mjs`, import.meta.url).href)});\n` +
       `process.stdout.write('EXPORTS:' + Object.keys(mod).length + '\\n');\n`,
   );
+  const childProbeFpBefore = evidenceFingerprint(EVIDENCE_WP4_DIR);
   try {
     // Import with the target configuration REMOVED: an import-time env read,
     // connection attempt or evidence write would surface as output, a throw or
@@ -948,10 +986,12 @@ test('the integrity runner has no import-time side effects', async () => {
   } finally {
     fs.rmSync(script, { force: true });
   }
-  // The evidence directory is created lazily on a LIVE run only — never by an
-  // import.
-  assert.equal(fs.existsSync(EVIDENCE_WP4_DIR), false,
-    'importing the integrity runner must not create the evidence directory');
+  // The evidence root is created lazily on a LIVE run only — never by an
+  // import. WP4B-2-BASE-01: the fingerprint comparison covers both an absent
+  // root and an existing root; a boolean exists-check would miss writes inside
+  // an already-existing directory.
+  assert.equal(evidenceFingerprint(EVIDENCE_WP4_DIR), childProbeFpBefore,
+    'a child-process import of the integrity runner must not change the WP4 evidence state');
 });
 
 test('the runner exports the documented core surface', () => {
@@ -2075,6 +2115,29 @@ after(() => {
   for (const dir of followUpTempDirs.splice(0)) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// WP4B-2-BASE-01: the evidence fingerprint helper must distinguish absence,
+// creation and nested content changes. Synthetic files only (owned temp dirs,
+// removed by the after() hook above).
+test('WP4 evidence fingerprint distinguishes creation and nested changes', () => {
+  const root = path.join(makeTempEvidence('wp4b-base-01-'), 'synthetic');
+  const snap = () => evidenceFingerprint(root);
+  const absent = snap();
+  assert.equal(snap(), absent);
+  fs.mkdirSync(root);
+  assert.notEqual(snap(), absent);
+  const run = path.join(root, 'run');
+  fs.mkdirSync(run);
+  const file = path.join(run, 'example.txt');
+  fs.writeFileSync(file, 'one');
+  const populated = snap();
+  assert.equal(snap(), populated);
+  fs.writeFileSync(file, 'two');
+  assert.notEqual(snap(), populated);
+  const changed = snap();
+  fs.writeFileSync(path.join(run, 'extra.txt'), 'x');
+  assert.notEqual(snap(), changed);
 });
 
 test('R1-follow-up: executeScenario rejects missing, undefined, no-op, false and wrong-scenario outcomes', async () => {
