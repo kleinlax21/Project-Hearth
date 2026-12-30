@@ -356,6 +356,43 @@ for (const [label, mutate, reason] of CORRUPTION_CASES) {
   });
 }
 
+// WP4B-2-D2 negative controls: the FORMER (NO ACTION) 0003 SQL and snapshot
+// bytes are reconstructed by a SINGLE inverse substitution on a temporary copy
+// (never mutating the originals, never depending on Git history) and must be
+// rejected INDEPENDENTLY by the updated D2 pins. The former bytes' hashes are
+// independent literal expectations.
+test('WP4B-2-D2 negative control: the former 0003 SQL is rejected independently by the D2 pins', (t) => {
+  const current = rd(path.join(APPROVED_MIGRATIONS, '0003_occurrence_integrity.sql')).toString('utf8');
+  // Single inverse substitution: the direct FK's DELETE action back to NO ACTION.
+  const former = current.replace('ON DELETE cascade', 'ON DELETE no action');
+  assert.notEqual(former, current, 'the inverse substitution must change the bytes');
+  assert.equal((former.match(/cascade/gi) ?? []).length, 0, 'former SQL contains no cascade');
+  // Independent literal expectation: the former SQL's pinned hash.
+  assert.equal(sha256(Buffer.from(former, 'utf8')),
+    '1e5d7d8fad4c50b10fe84136b592f7c066a35dc692e1e22fc2dba478d4de3756');
+  const dir = makeCorruptedCopy(t, (d) => {
+    fs.writeFileSync(path.join(d, '0003_occurrence_integrity.sql'), Buffer.from(former, 'utf8'));
+  });
+  assertCandidateRejection(dir, 'SQL_HASH_MISMATCH');
+});
+
+test('WP4B-2-D2 negative control: the former 0003 snapshot is rejected independently by the D2 pins', (t) => {
+  const current = rd(path.join(APPROVED_MIGRATIONS, 'meta', '0003_snapshot.json')).toString('utf8');
+  // Single inverse substitution targeted at the occurrences_household_fk block.
+  const former = current.replace(
+    /("occurrences_household_fk": \{\s*"name": "occurrences_household_fk",[\s\S]*?"onDelete": \")cascade(")/,
+    '$1no action$2',
+  );
+  assert.notEqual(former, current, 'the inverse substitution must change the bytes');
+  // Independent literal expectation: the former snapshot's pinned hash.
+  assert.equal(sha256(Buffer.from(former, 'utf8')),
+    '472554245795d7c2cf07182656bb5ec198024f63b35706edd13d24588f9b715f');
+  const dir = makeCorruptedCopy(t, (d) => {
+    fs.writeFileSync(path.join(d, 'meta', '0003_snapshot.json'), Buffer.from(former, 'utf8'));
+  });
+  assertCandidateRejection(dir, 'SNAPSHOT_HASH_MISMATCH');
+});
+
 test('candidate: missing or non-directory migration path fails closed', (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'hearth-wp4-preflight-missing-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));

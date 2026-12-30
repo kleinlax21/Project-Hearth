@@ -155,7 +155,10 @@ export function normalizeAction(code) {
  * and target columns, delete and update rules. The 16 baseline/0001 entries
  * mirror the preserved 0000/0001 SQL; the final two are the WP4A 0003
  * additions. Update rule is 'no action' for every entry (0000, 0001 and 0003
- * all declare ON UPDATE no action).
+ * all declare ON UPDATE no action). WP4B-2-D2 (defect WP4B-2-J-01): the
+ * direct FK occurrences_household_fk has deleteRule 'cascade' (the reviewed
+ * Scenario J remedy); the composite FK occurrences_task_household_fk remains
+ * 'no action' on both delete and update.
  */
 export const EXPECTED_WP4_FOREIGN_KEYS = Object.freeze([
   // --- 0000 baseline -----------------------------------------------------
@@ -177,7 +180,7 @@ export const EXPECTED_WP4_FOREIGN_KEYS = Object.freeze([
   Object.freeze({ conname: 'recurring_tasks_supply_product_fk', sourceTable: 'recurring_tasks', targetTable: 'products', sourceColumns: Object.freeze(['supply_product_id']), targetColumns: Object.freeze(['id']), deleteRule: 'set null', updateRule: 'no action' }),
   Object.freeze({ conname: 'recurring_tasks_supply_location_fk', sourceTable: 'recurring_tasks', targetTable: 'locations', sourceColumns: Object.freeze(['supply_location_id']), targetColumns: Object.freeze(['id']), deleteRule: 'set null', updateRule: 'no action' }),
   // --- 0003 WP4 occurrence integrity -----------------------------------------
-  Object.freeze({ conname: 'occurrences_household_fk', sourceTable: 'task_occurrences', targetTable: 'households', sourceColumns: Object.freeze(['household_id']), targetColumns: Object.freeze(['id']), deleteRule: 'no action', updateRule: 'no action' }),
+  Object.freeze({ conname: 'occurrences_household_fk', sourceTable: 'task_occurrences', targetTable: 'households', sourceColumns: Object.freeze(['household_id']), targetColumns: Object.freeze(['id']), deleteRule: 'cascade', updateRule: 'no action' }),
   Object.freeze({ conname: 'occurrences_task_household_fk', sourceTable: 'task_occurrences', targetTable: 'recurring_tasks', sourceColumns: Object.freeze(['task_id', 'household_id']), targetColumns: Object.freeze(['id', 'household_id']), deleteRule: 'no action', updateRule: 'no action' }),
 ].map(Object.freeze));
 

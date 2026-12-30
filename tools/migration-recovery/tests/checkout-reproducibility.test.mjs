@@ -74,7 +74,7 @@ const APPROVED_HASHES = {
   '0002_backfill_task_occurrence_households.sql':
     '10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495',
   '0003_occurrence_integrity.sql':
-    '1e5d7d8fad4c50b10fe84136b592f7c066a35dc692e1e22fc2dba478d4de3756',
+    '7cc718b4db17715aa8fbdd469c0262ac7defb8dfd58efe5809c0746516e7f82b',
 };
 
 // Representative excluded paths that must retain unspecified attributes.

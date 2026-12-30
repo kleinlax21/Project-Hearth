@@ -74,7 +74,7 @@ export const APPROVED_SQL_HASHES = Object.freeze({
   '0002_backfill_task_occurrence_households.sql':
     '10df8433367c2d67aa45202e120d76725541c845e154c5aa1135c6f457d73495',
   '0003_occurrence_integrity.sql':
-    '1e5d7d8fad4c50b10fe84136b592f7c066a35dc692e1e22fc2dba478d4de3756',
+    '7cc718b4db17715aa8fbdd469c0262ac7defb8dfd58efe5809c0746516e7f82b',
 });
 
 /** Exact approved snapshot filenames, in journal order. */
@@ -99,7 +99,7 @@ export const APPROVED_SNAPSHOT_HASHES = Object.freeze({
   '0002_snapshot.json':
     'c4c3080ad5cc1e8cb9eeb0918a5f1233814dcdc14ab4b9397947844b9f5c4b16',
   '0003_snapshot.json':
-    '472554245795d7c2cf07182656bb5ec198024f63b35706edd13d24588f9b715f',
+    '08a45b5fe0d7638e1d5a262ddb83efecf13cb447eafe3950350cccad2024c915',
 });
 
 /**

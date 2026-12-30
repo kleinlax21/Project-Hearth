@@ -585,29 +585,22 @@ function integrityMock(options = {}) {
 
   function enforceHouseholdDelete(hhId) {
     const hh = String(hhId);
-    const tasksWithHH = (state.rows.recurring_tasks ?? []).filter(
-      (t) => String(t.household_id) === hh,
+    // WP4B-2-D2 (defect WP4B-2-J-01): occurrences_household_fk is ON DELETE
+    // CASCADE — deleting a household cascades to ALL of its occurrences
+    // DIRECTLY. The obsolete direct NO ACTION residual rejection is removed;
+    // the composite FK occurrences_task_household_fk remains NO ACTION and the
+    // task-cascade chain is unchanged. Unrelated rows are preserved.
+    const taskIds = new Set((state.rows.recurring_tasks ?? [])
+      .filter((t) => String(t.household_id) === hh)
+      .map((t) => String(t.id)));
+    // Cascade: delete tasks of this household (household FK cascade), then
+    // occurrences of those tasks (task cascade) AND every occurrence directly
+    // referencing this household (direct FK cascade).
+    state.rows.task_occurrences = (state.rows.task_occurrences ?? []).filter(
+      (o) => String(o.household_id) !== hh && !taskIds.has(String(o.task_id)),
     );
-    const taskIds = new Set(tasksWithHH.map((t) => String(t.id)));
-    // NO ACTION residual check: occurrences referencing this household whose
-    // parent tasks are NOT deleted by the cascade would violate
-    // occurrences_household_fk.
-    const residual = (state.rows.task_occurrences ?? []).filter(
-      (o) => String(o.household_id) === hh && !taskIds.has(String(o.task_id)),
-    );
-    if (residual.length > 0) {
-      throw new MockPgError('23503', {
-        constraint: 'occurrences_household_fk',
-        table: 'task_occurrences',
-        column: 'household_id',
-      });
-    }
-    // Cascade: delete tasks of this household, then occurrences of those tasks.
     state.rows.recurring_tasks = (state.rows.recurring_tasks ?? []).filter(
       (t) => String(t.household_id) !== hh,
-    );
-    state.rows.task_occurrences = (state.rows.task_occurrences ?? []).filter(
-      (o) => !taskIds.has(String(o.task_id)),
     );
     state.rows.households = (state.rows.households ?? []).filter(
       (h) => String(h.id) !== hh,
@@ -3248,3 +3241,145 @@ for (const [name, history, checkpoint, trigger, mutate] of [
     }
   });
 }
+
+// ===========================================================================
+// WP4B-2-D2 — FK referential-action drift, rejected household DELETE and
+// successful mock J coverage. Mock-only: the mock is a model of the intended
+// outcome and cannot prove PostgreSQL trigger/RI behavior. The injected
+// rejection SQLSTATE is SYNTHETIC (the live D1 run captured NO SQLSTATE).
+// No live database, Docker or network access.
+// ===========================================================================
+
+test('WP4B-2-D2: FK referential-action drift is rejected at the post-0003 checkpoint (exit 1)', async () => {
+  // Each variant injects an OBSERVED catalog drift (literal action codes,
+  // independent of the pinned expectation constants) through the real catalog
+  // seam and runs the REAL executeIntegrityCommand('all') chain. Both
+  // occurrence FKs first exist after 0003, so every variant must stop the
+  // chain at the post-0003 checkpoint (history stops at 4). The healthy
+  // control must still exit 0 — the drift, not the harness shape, causes the
+  // failure.
+  const variants = [
+    {
+      name: 'direct FK DELETE reverting to NO ACTION',
+      fault: (rows) => rows.map((r) => (r.conname === 'occurrences_household_fk' ? { ...r, confdeltype: 'a' } : r)),
+      problem: 'occurrences_household_fk: delete rule no action != cascade',
+    },
+    {
+      name: 'composite FK DELETE becoming CASCADE',
+      fault: (rows) => rows.map((r) => (r.conname === 'occurrences_task_household_fk' ? { ...r, confdeltype: 'c' } : r)),
+      problem: 'occurrences_task_household_fk: delete rule cascade != no action',
+    },
+    {
+      name: 'unintended UPDATE cascade on the direct FK',
+      fault: (rows) => rows.map((r) => (r.conname === 'occurrences_household_fk' ? { ...r, confupdtype: 'c' } : r)),
+      problem: 'occurrences_household_fk: update rule cascade != no action',
+    },
+  ];
+  for (const v of variants) {
+    const harness = integrityHarness({
+      catalogFault: (kind, rows) => (kind === 'constraints' ? v.fault(rows) : undefined),
+    });
+    useMocks(harness);
+    const capture = captureConsole();
+    let exitCode;
+    await capture.run(async () => {
+      exitCode = await executeIntegrityCommand('all');
+    });
+    assert.equal(exitCode, 1, `variant "${v.name}" must exit 1`);
+    const joined = capture.lines.join('\n');
+    assert.match(joined, /post-0003 catalog/i, `variant "${v.name}" must fail at the post-0003 checkpoint`);
+    assert.ok(joined.includes(v.problem),
+      `variant "${v.name}" must report "${v.problem}", got: ${joined}`);
+    // The drift is recorded as a failed check naming the FK and the action.
+    assert.ok(JSON.stringify(failedChecks()).includes(v.problem),
+      `variant "${v.name}": the drift must be recorded against the named FK and action`);
+    assert.equal(harness.mock.state.history.length, 4,
+      `variant "${v.name}": history must stop at 4 entr(y/ies)`);
+    assertNoSecret(joined);
+  }
+  // Healthy control: the same harness shape WITHOUT the fault still exits 0.
+  const healthy = integrityHarness();
+  useMocks(healthy);
+  const healthyCapture = captureConsole();
+  let healthyExit;
+  await healthyCapture.run(async () => {
+    healthyExit = await executeIntegrityCommand('all');
+  });
+  assert.equal(healthyExit, 0, 'the D2 drift healthy control run must exit 0');
+});
+
+test('WP4B-2-D2: a rejected household DELETE fails scenario J and stops the run fail-closed (exit 1)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  // Inject the rejection AT the scenario J household DELETE statement. The
+  // mock error code is SYNTHETIC — this proves the fail-closed stop behavior
+  // (J failure, successful rollback + restoration, no K/L, no repeatability,
+  // no PASS), NOT that the live D1 run captured this SQLSTATE (it did not;
+  // SQLSTATE was NOT_CAPTURED). Violation attribution is unchanged.
+  let fired = false;
+  const harness = integrityHarness({
+    queryFault: (sql) => {
+      if (!fired && sql.startsWith('delete from households')) {
+        fired = true;
+        throw new MockPgError('23503', {
+          constraint: 'occurrences_household_fk',
+          table: 'task_occurrences',
+          column: 'household_id',
+          message: 'injected household DELETE rejection (synthetic fault)',
+        });
+      }
+      return undefined;
+    },
+  });
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b-d2-reject-hh-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 1);
+    assert.equal(fired, true, 'the injected rejection must fire');
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'FAIL');
+    // Fail-closed stop: A–I passed, J failed; K/L never ran; no repeatability
+    // section and no PASS. Rollback + restoration succeeded on the healthy
+    // client path.
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id),
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']);
+    assert.equal(doc.sections.scenarioJ.ok, false);
+    const jSummary = doc.sections.scenarioSummary.find((r) => r.id === 'J');
+    assert.equal(jSummary.ok, false);
+    assert.equal(jSummary.restorationOk, true);
+    assert.equal(doc.sections.scenarioK, undefined);
+    assert.equal(doc.sections.repeatability, undefined);
+    assertNoSecret(cap.lines.join('\n'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('WP4B-2-D2: a successful mock J removes the controlled chain, preserves fixtures and restores state (exit 0)', async () => {
+  process.env.HEARTH_MIGRATION_INTEGRITY_TEST_URL = MOCK_URL;
+  const harness = integrityHarness();
+  useMocks(harness);
+  const tmp = makeTempEvidence('wp4b-d2-mock-j-');
+  try {
+    configureSeams({ evidenceDir: tmp });
+    const cap = captureConsole();
+    const code = await cap.run(() => executeIntegrityCommand('all'));
+    assert.equal(code, 0);
+    assert.equal(failedChecks().length, 0);
+    const doc = readEvidence(tmp);
+    assert.equal(doc.status, 'PASS');
+    assert.deepEqual(doc.sections.scenarioSummary.map((r) => r.id),
+      ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L']);
+    const j = doc.sections.scenarioSummary.find((r) => r.id === 'J');
+    assert.equal(j.ok, true);
+    assert.equal(j.restorationOk, true);
+    // The controlled household is gone (direct occurrence cascade modeled) and
+    // exactly the two fixture households survive; unrelated state is restored.
+    assert.equal(harness.mock.state.rows.households.length, 2);
+    assertNoSecret(cap.lines.join('\n'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

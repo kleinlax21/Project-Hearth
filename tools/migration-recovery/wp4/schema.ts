@@ -160,8 +160,11 @@ export const recurringTasks = pgTable('recurring_tasks', {
 // Baseline table: task_occurrences + household ownership (WP4A integrity).
 // household_id is NOT NULL (0002 backfill completed in WP3B). The composite FK
 // occurrences_task_household_fk requires recurring_tasks_id_household_uq on
-// recurring_tasks(id, household_id); both new FKs are explicit no action on
-// delete and update — no cascade is added. Existing indexes are preserved.
+// recurring_tasks(id, household_id). WP4B-2-D2 (defect WP4B-2-J-01): the
+// direct FK occurrences_household_fk is ON DELETE CASCADE / ON UPDATE NO ACTION
+// — the reviewed Scenario J remedy; the composite FK remains explicit NO ACTION
+// on delete and update. Existing cascade FKs, legacy columns and indexes are
+// preserved.
 export const taskOccurrences = pgTable('task_occurrences', {
   id: uuid('id').primaryKey().defaultRandom(),
   householdId: uuid('household_id').notNull(),
@@ -174,6 +177,6 @@ export const taskOccurrences = pgTable('task_occurrences', {
   index('task_occurrences_task_idx').on(t.taskId),
   index('task_occurrences_household_idx').on(t.householdId),
   uniqueIndex('task_occurrences_operation_idx').on(t.operationId),
-  foreignKey({ name: 'occurrences_household_fk', columns: [t.householdId], foreignColumns: [households.id] }).onDelete('no action').onUpdate('no action'),
+  foreignKey({ name: 'occurrences_household_fk', columns: [t.householdId], foreignColumns: [households.id] }).onDelete('cascade').onUpdate('no action'),
   foreignKey({ name: 'occurrences_task_household_fk', columns: [t.taskId, t.householdId], foreignColumns: [recurringTasks.id, recurringTasks.householdId] }).onDelete('no action').onUpdate('no action'),
 ]);

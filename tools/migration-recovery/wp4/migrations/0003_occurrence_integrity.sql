@@ -1,4 +1,4 @@
 ALTER TABLE "recurring_tasks" ADD CONSTRAINT "recurring_tasks_id_household_uq" UNIQUE("id","household_id");--> statement-breakpoint
 ALTER TABLE "task_occurrences" ALTER COLUMN "household_id" SET NOT NULL;--> statement-breakpoint
-ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_household_fk" FOREIGN KEY ("household_id") REFERENCES "public"."households"("id") ON DELETE no action ON UPDATE no action;--> statement-breakpoint
+ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_household_fk" FOREIGN KEY ("household_id") REFERENCES "public"."households"("id") ON DELETE cascade ON UPDATE no action;--> statement-breakpoint
 ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_task_household_fk" FOREIGN KEY ("task_id","household_id") REFERENCES "public"."recurring_tasks"("id","household_id") ON DELETE no action ON UPDATE no action;

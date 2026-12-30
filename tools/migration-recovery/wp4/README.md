@@ -102,3 +102,25 @@ Phase boundaries: WP4B-1B-R1 = this bounded execution-safety correction (self-ve
 - **Retained observed violation identity:** successful expected rejections retain the observed identity (sqlstate/table/constraint/column) separately from the approved expectation — individual saved sections AND `scenarioSummary`; mismatch preserved via the cause chain; only safe structured fields persisted, never raw messages.
 - **Compromised-client discard:** a client whose scenario or fixture ROLLBACK failed is marked compromised and discarded via `release(error)` — never normal `release()`; no further SQL on it; dual failures preserve both diagnostics (`scenarioError` + new `rollbackError`) including falsy operation failures.
 - Regression: `node --test tools/migration-recovery/tests/` — 362/362 PASS, exit 0 (354 preserved + 8 new); `node --test tools/migration-recovery/wp4/integrity.test.mjs` — 5/5 PASS, exit 0. Mock-only: NO live verification is claimed; approved migration SQL unchanged.
+## WP4B-2-D2 (2026-12-30, offline) — occurrence household cascade correction
+
+Defect WP4B-2-J-01 (2026-12-19 authorized live run, PostgreSQL 16.16): Scenario J's controlled household DELETE was rejected by the parent-side FK `occurrences_household_fk` on `task_occurrences` (284 checks passed, 1 failed, exit 1; SQLSTATE NOT_CAPTURED; trigger timing remains a hypothesis). Codex accepted D1's historical attribution and authorized D2 as the FIRST REVIEWED REPAIR ATTEMPT (0 repairs before it).
+
+The unpublished, isolated WP4 candidate 0003 is corrected IN PLACE — a fresh-target candidate only: no journal change, no 0004, no application to any database, no production migration history rewritten, and the failed version remains preserved through the immutable base commits and the untouched evidence.
+
+- `occurrences_household_fk` (`task_occurrences(household_id)` → `households(id)`): ON DELETE **NO ACTION → CASCADE**; ON UPDATE NO ACTION preserved.
+- `occurrences_task_household_fk` (`task_id, household_id` → `recurring_tasks(id, household_id)`): NO ACTION on both delete and update — unchanged.
+- All other actions, indexes, types, names, order, validation and nondeferrable behavior unchanged; the four statements remain in the corrected order 4, 1, 2, 3 with three breakpoint markers; `_journal.json` unchanged.
+
+Two candidates now exist in the record — they must not be conflated:
+
+| Candidate | 0003 SQL SHA-256 | 0003 snapshot SHA-256 | Where described |
+|---|---|---|---|
+| Former (base `4118493b`, committed `7865c5c5`) | `1e5d7d8f…de3756` (651 bytes) | `47255424…b715f` (28146 bytes) | the preserved live evidence `evidence-wp4/` |
+| D2 (this work package) | `7cc718b4…e7f82b` (649 bytes) | `08a45b5f…24c915` (28144 bytes) | the D2 commit |
+
+`_journal.json` remains `783b0d08…c5e2` for both. Pins updated: `integrity-candidate.mjs` (0003 SQL + snapshot) and `tests/checkout-reproducibility.test.mjs` (0003 SQL literal).
+
+Offline regression coverage (new vs retained): NEW — static exactly-one-cascade assertion in `integrity.test.mjs` (replacing the blanket no-cascade assertion, equally strict), isolated schema action check, former-bytes negative controls (single inverse substitution on temporary copies, rejected independently by the new pins), FK referential-action drift injections (direct DELETE → NO ACTION, composite DELETE → CASCADE, unintended UPDATE cascade → post-0003 checkpoint), rejected household DELETE fail-closed stop (J failure, rollback+restoration, no K/L/repeatability/PASS), successful mock J row-state coverage; mock `enforceHouseholdDelete` now models the direct occurrence cascade (obsolete residual rejection removed). RETAINED — A–L scenarios, target guard, redaction, evidence, migration history, stage ordering, exact catalog, full row-preservation safeguards, all pre-existing corruption/fault tests.
+
+Mock-only: NO live verification is claimed; the mock cannot prove PostgreSQL trigger/RI behavior; offline results cannot establish live cascade behavior or independent approval. WP4B-2 remains BLOCKED — CODEX REVIEW pending a separately authorized fresh-target live verification.

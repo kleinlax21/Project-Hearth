@@ -87,7 +87,7 @@ test('0003 snapshot equals 0002 apart from the intended additions', () => {
     tableTo: 'households',
     columnsFrom: ['household_id'],
     columnsTo: ['id'],
-    onDelete: 'no action',
+    onDelete: 'cascade',
     onUpdate: 'no action',
   });
   assert.deepEqual(to.foreignKeys['occurrences_task_household_fk'], {
@@ -99,7 +99,8 @@ test('0003 snapshot equals 0002 apart from the intended additions', () => {
     onDelete: 'no action',
     onUpdate: 'no action',
   });
-  // Preserved cascade FKs are untouched; no cascade was added.
+  // WP4B-2-D2: the direct FK's DELETE is the ONE intended cascade; the
+  // composite FK and the preserved cascade FKs are unchanged.
   assert.equal(to.foreignKeys['task_occurrences_task_id_recurring_tasks_id_fk'].onDelete, 'cascade');
   assert.equal(rt.foreignKeys['recurring_tasks_household_id_households_id_fk'].onDelete, 'cascade');
   delete rt.uniqueConstraints['recurring_tasks_id_household_uq'];
@@ -114,7 +115,9 @@ test('0003 SQL is exactly the four intended statements, unique before composite 
   assert.equal(files.length, 1);
   const raw = readFileSync(path.join(WP4, 'migrations', files[0]), 'utf8');
   assert.ok(!/\bdrop\b/i.test(raw), 'no destructive statements');
-  assert.ok(!/cascade/i.test(raw), 'no cascade introduced');
+  // WP4B-2-D2: the blanket no-cascade assertion is replaced by an equally
+  // strict check — exactly ONE cascade in 0003, on the direct FK's DELETE.
+  assert.equal((raw.match(/cascade/gi) ?? []).length, 1, 'exactly one cascade introduced (direct FK DELETE only)');
   // Split on the actual generated breakpoint markers, not on ';'. The file is
   // four statements separated by three markers - assert both counts.
   const parts = raw.split('--> statement-breakpoint').map((s) => s.trim()).filter(Boolean);
@@ -125,7 +128,7 @@ test('0003 SQL is exactly the four intended statements, unique before composite 
   assert.deepEqual(exact, [
     'ALTER TABLE "recurring_tasks" ADD CONSTRAINT "recurring_tasks_id_household_uq" UNIQUE("id","household_id")',
     'ALTER TABLE "task_occurrences" ALTER COLUMN "household_id" SET NOT NULL',
-    'ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_household_fk" FOREIGN KEY ("household_id") REFERENCES "public"."households"("id") ON DELETE no action ON UPDATE no action',
+    'ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_household_fk" FOREIGN KEY ("household_id") REFERENCES "public"."households"("id") ON DELETE cascade ON UPDATE no action',
     'ALTER TABLE "task_occurrences" ADD CONSTRAINT "occurrences_task_household_fk" FOREIGN KEY ("task_id","household_id") REFERENCES "public"."recurring_tasks"("id","household_id") ON DELETE no action ON UPDATE no action',
   ]);
   const stmts = parts.map((s) => norm(s.replace(/;$/, '')));
@@ -141,8 +144,20 @@ test('0003 SQL is exactly the four intended statements, unique before composite 
   // Kit 0.31.11 does not emit; whitespace is now optional.
   assert.match(stmts[iUq], /UNIQUE\s*\(\s*"?id"?\s*,\s*"?household_id"?\s*\)/i);
   assert.match(stmts[iH], /FOREIGN KEY \(?"?household_id"?\) REFERENCES .*households/i);
-  assert.match(stmts[iH], /ON DELETE no action ON UPDATE no action/i);
+  assert.match(stmts[iH], /ON DELETE cascade ON UPDATE no action/i);
   assert.match(stmts[iC], /FOREIGN KEY \(?"?task_id"?, ?"?household_id"?\) REFERENCES .*recurring_tasks/i);
   assert.match(stmts[iC], /ON DELETE no action ON UPDATE no action/i);
   assert.match(stmts[iNn], /^ALTER TABLE "?task_occurrences"? ALTER COLUMN "?household_id"? SET NOT NULL/i);
+});
+
+test('the isolated schema declares the same occurrence FK actions (WP4B-2-D2)', () => {
+  const schema = readFileSync(path.join(WP4, 'schema.ts'), 'utf8');
+  // Direct FK: ON DELETE cascade, ON UPDATE no action (the reviewed J remedy).
+  const direct = schema.match(/foreignKey\(\{ name: 'occurrences_household_fk'[^\n]*/);
+  assert.ok(direct, 'occurrences_household_fk declaration present');
+  assert.match(direct[0], /\.onDelete\('cascade'\)\.onUpdate\('no action'\)/);
+  // Composite FK: NO ACTION on both delete and update — unchanged.
+  const composite = schema.match(/foreignKey\(\{ name: 'occurrences_task_household_fk'[^\n]*/);
+  assert.ok(composite, 'occurrences_task_household_fk declaration present');
+  assert.match(composite[0], /\.onDelete\('no action'\)\.onUpdate\('no action'\)/);
 });
